@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v60T';
+const APP_BUILD = 'v60U';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -17934,12 +17934,15 @@ app.get('/api/dpr/dates/:floor', async (req, res) => {
   try {
     let rows;
     if (pgPool) {
-      const r = await pgPool.query('SELECT DISTINCT date FROM dpr_records WHERE floor=$1 ORDER BY date DESC', [req.params.floor]);
+      const r = await pgPool.query('SELECT date, MAX(COALESCE(rev,0)) AS rev FROM dpr_records WHERE floor=$1 GROUP BY date ORDER BY date DESC', [req.params.floor]);
       rows = r.rows;
     } else {
-      rows = db.prepare('SELECT DISTINCT date FROM dpr_records WHERE floor = ? ORDER BY date DESC').all(req.params.floor);
+      rows = db.prepare('SELECT date, MAX(COALESCE(rev,0)) AS rev FROM dpr_records WHERE floor = ? GROUP BY date ORDER BY date DESC').all(req.params.floor);
     }
-    res.json({ ok: true, dates: rows.map(r => r.date) });
+    // v60U (Ishan, 29 Nov): `revs` lets the client tell a STALE cached day from a current one — Analytics summed
+    // whatever copy of each day the browser had cached (MC27 Nov: 397.75 L) while the Plant Report, live, had 520.80 L.
+    const revs = {}; rows.forEach(r => { revs[r.date] = Number(r.rev || 0); });
+    res.json({ ok: true, dates: rows.map(r => r.date), revs });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -32092,6 +32095,7 @@ async function _v57fDayYield(from, to, floorFilter) {
   const tt = await q(`SELECT floor, production_day, issued_at, scan_out_at, scan_in_at, created_at,
                              COALESCE(virgin_kg,0) AS v, COALESCE(colour_kg,0) AS c, COALESCE(fg_remelt_kg,0) AS f,
                              COALESCE(salvage_kg,0) + COALESCE(cutting_kg,0) AS r, COALESCE(cutting_kg,0) AS rc, COALESCE(return_solution_kg,0) AS rs,
+                             COALESCE(return_solution_l,0) AS rsl,   -- v60U: litres too, so the ladder can show both units
                              COALESCE(salvage_kg,0) AS sk, reuse_json, salvage_account
                         FROM gpr_tt WHERE production_day BETWEEN ${P1} AND ${P2}
                            OR SUBSTR(COALESCE(issued_at, scan_out_at, ''),1,10) BETWEEN ${P1} AND ${P2}`, [shift(-30), (() => { const d = new Date(Date.parse(to + 'T00:00:00Z') + 86400000); return d.toISOString().slice(0, 10); })()]);
@@ -32103,7 +32107,7 @@ async function _v57fDayYield(from, to, floorFilter) {
     else if (!r.scan_in_at && String(r.production_day || '') < HR_LIVE) d = r.production_day;   // legacy, no lifecycle
     if (!d || d < from || d > to) return;                                                      // WIP, or outside the window
     const m = cell(d, fl).material;
-    m.virginKg += +r.v || 0; m.colourKg += +r.c || 0; m.fgRemeltKg += +r.f || 0; m.reuseInKg += +r.r || 0; m.returnUsedKg += +r.rs || 0; m.tanks += 1;   // v58M item 8
+    m.virginKg += +r.v || 0; m.colourKg += +r.c || 0; m.fgRemeltKg += +r.f || 0; m.reuseInKg += +r.r || 0; m.returnUsedKg += +r.rs || 0; m.returnUsedL = (m.returnUsedL || 0) + (+r.rsl || 0); m.tanks += 1;   // v60U: + litres   // v58M item 8
     m.reuseCuttingKg += +r.rc || 0; m.reuseSalvageKg += (+r.r || 0) - (+r.rc || 0);   // v59B
     // v60I: the oily-salvage share of this tank's reuse (its reuse lines; legacy tanks: the primary account) is
     // shown under its own head and taken out of the salvage line — the net material is unchanged.
@@ -32132,22 +32136,33 @@ async function _v57fDayYield(from, to, floorFilter) {
       m.generatedKg += kg; m.generatedOwnKg += kg; m.oilyGenKg += kg; if (r.st === 'p') m.oilyGenPendingKg += kg; else m.oilyGenAcceptedKg += kg;
     });
   } catch (e) { console.warn('[v60I oily-gen] skipped:', e.message); }
-  const gen = await q(`SELECT production_day AS d, floor, CASE WHEN source='tracking' THEN 'tracking' ELSE 'own' END AS src,
+  const gen = await q(`SELECT production_day AS d, floor, CASE WHEN source='tracking' THEN 'tracking' ELSE 'own' END AS src, account,   -- v60U: + account (AIM / PI / printing split)
                                CASE WHEN account='cutting' THEN 'cut' ELSE 'sal' END AS acc, CASE WHEN COALESCE(receipt_status,'')='pending' THEN 'p' ELSE 'a' END AS st, SUM(qty_kg) AS kg FROM gpr_ledger
                         WHERE movement_type='generation' AND COALESCE(receipt_status,'') <> 'rejected'
                           AND source <> 'estimate' AND source <> 'return' AND account <> 'return_remelt'   -- v58I: no estimates, no returned FG
                           AND account <> 'oily_salvage'   -- v60I: oily has its own head above (floor by machine)
-                          AND production_day BETWEEN ${P1} AND ${P2} GROUP BY production_day, floor, CASE WHEN source='tracking' THEN 'tracking' ELSE 'own' END,
-                          CASE WHEN account='cutting' THEN 'cut' ELSE 'sal' END, CASE WHEN COALESCE(receipt_status,'')='pending' THEN 'p' ELSE 'a' END`, [from, to]);   // v59B: + account / status split
+                          AND production_day BETWEEN ${P1} AND ${P2} GROUP BY production_day, floor, CASE WHEN source='tracking' THEN 'tracking' ELSE 'own' END, account,
+                          CASE WHEN account='cutting' THEN 'cut' ELSE 'sal' END, CASE WHEN COALESCE(receipt_status,'')='pending' THEN 'p' ELSE 'a' END`, [from, to]);   // v59B: + account / status split; v60U: + account
   gen.forEach(r => { const fl = r.floor || 'unknown'; if (floorFilter && fl !== floorFilter) return;
     const m = cell(r.d, fl).material, kg = +r.kg || 0; m.generatedKg += kg; if (r.src === 'tracking') m.trackingSalvageKg += kg; else m.generatedOwnKg += kg;
-    if (r.src === 'tracking') { if (r.st === 'p') m.genTrkPendingKg += kg; else m.genTrkAcceptedKg += kg; }
+    if (r.src === 'tracking') { if (r.st === 'p') m.genTrkPendingKg += kg; else m.genTrkAcceptedKg += kg; m.genTrkByAcc = m.genTrkByAcc || {}; m.genTrkByAcc[r.account || 'salvage'] = (m.genTrkByAcc[r.account || 'salvage'] || 0) + kg; }   // v60U: by account
     else if (r.acc === 'cut') { if (r.st === 'p') m.genCutPendingKg += kg; else m.genCutAcceptedKg += kg; }
     else { if (r.st === 'p') m.genSalManualPendingKg += kg; else m.genSalManualAcceptedKg += kg; } });
   // ── output: the day's DPR production, converted to packable kg per batch ──
-  const dp = await q(`SELECT UPPER(batch_number) AS bn, date AS d, SUM(COALESCE(qty_lakhs,0)) AS l FROM production_actuals
-                       WHERE date BETWEEN ${P1} AND ${P2} AND COALESCE(batch_number,'') <> '' GROUP BY UPPER(batch_number), date`, [from, to]);
-  const bns = Array.from(new Set(dp.map(r => r.bn)));
+  // ═══ v60U (Ishan, 29 Nov): the floor's Prod. L must be the Plant Report's floor total. Three leaks closed:
+  //   1. runs saved WITHOUT a batch number were dropped (FF 28/11: 3.75 L on MC16 B/C; GF: 1.60 L);
+  //   2. a batch with no GPR tank yet (first shifts of a new batch, TEMP batches) was dropped;
+  //   3. a batch was credited to the floor of its TANKS (MIN(floor) across its tanks), not the floor whose machine ran it.
+  // Now: the row's own DPR floor decides (GF / FF→1F / SF→2F; TT floor only as fallback), every litre is listed, and a
+  // run that cannot carry a batch yield (no batch, no tank) takes the floor-day's own packable share and label weight,
+  // flagged as an estimate.
+  const _v60uFl = f => ({ GF: 'GF', FF: '1F', SF: '2F', '1F': '1F', '2F': '2F' })[String(f || '').toUpperCase()] || null;
+  const dp = await q(`SELECT COALESCE(UPPER(batch_number),'') AS bn, date AS d, floor AS dpr_floor, SUM(COALESCE(qty_lakhs,0)) AS l FROM production_actuals
+                       WHERE date BETWEEN ${P1} AND ${P2} GROUP BY COALESCE(UPPER(batch_number),''), date, floor`, [from, to]);
+  const bns = Array.from(new Set(dp.map(r => r.bn).filter(Boolean)));
+  const _v60uEst = [];   // { d, fl, bn, dD, reason }
+  const _v60uPush = (r, fl, reason) => { const dD = +r.l || 0; if (dD > 0 && fl && !(floorFilter && fl !== floorFilter)) _v60uEst.push({ d: r.d, fl, bn: r.bn, dD, reason }); };
+  dp.filter(r => !r.bn).forEach(r => _v60uPush(r, _v60uFl(r.dpr_floor) || 'unknown', 'no batch number on the DPR entry'));
   if (bns.length) {
     const ph = bns.map((_, i) => pgPool ? '$' + (i + 1) : '?').join(',');
     const flOf = {}, dpTot = {};
@@ -32158,14 +32173,16 @@ async function _v57fDayYield(from, to, floorFilter) {
     const yc = {};
     // v60I: the per-batch yields were awaited one by one (~25 queries each, 60+ batches for a month — minutes);
     // now computed up front, 6 at a time, through the memoised gprComputeYield.
-    const needBn = Array.from(new Set(dp.filter(r => { const fl = flOf[r.bn]; return fl && !(floorFilter && fl !== floorFilter) && (+r.l || 0) > 0 && (dpTot[r.bn] || 0) > 0; }).map(r => r.bn)));
+    const _flRow = r => _v60uFl(r.dpr_floor) || flOf[r.bn] || null;   // v60U: DPR floor first, TT floor as fallback
+    const needBn = Array.from(new Set(dp.filter(r => { const fl = r.bn && _flRow(r); return fl && !(floorFilter && fl !== floorFilter) && (+r.l || 0) > 0 && (dpTot[r.bn] || 0) > 0; }).map(r => r.bn)));
     await _v60iMapLimit(needBn, 6, async (bn) => { try { yc[bn] = await gprComputeYield(bn); } catch (e) { yc[bn] = null; console.warn('[v60I day-yield] ' + bn + ': ' + e.message); } });
     for (const r of dp) {
-      const fl = flOf[r.bn]; if (!fl) continue;            // a batch with no GPR tank is not on a GPR floor yet
+      if (!r.bn) continue;                                 // v60U: blank-batch rows are estimated below
+      const fl = _flRow(r); if (!fl) { _v60uPush(r, 'unknown', 'floor not recorded'); continue; }
       if (floorFilter && fl !== floorFilter) continue;
       const dD = +r.l || 0, dTot = dpTot[r.bn] || 0;
       if (!(dD > 0) || !(dTot > 0)) continue;
-      const y = yc[r.bn]; if (!y) continue;
+      const y = yc[r.bn]; if (!y) { _v60uPush(r, fl, flOf[r.bn] ? 'batch yield not computable' : 'no GPR tank for the batch yet'); continue; }
       // v57H (Ishan): weight = the batch's LABEL average weight (gprAvgMg — the same weight the TTs are
       // issued on); packable share = packable lakhs to date (packed + WIP) ÷ DPR production to date.
       const packL = Number(y.numerator.packedLakhs || 0) + Number(y.numerator.packableWipLakhs != null ? y.numerator.packableWipLakhs : y.numerator.wipLakhs || 0);   // v58K: WIP × A-grade
@@ -32184,6 +32201,18 @@ async function _v57fDayYield(from, to, floorFilter) {
         packableDayL: +packDayL.toFixed(3), outputKg: +outKg.toFixed(1) });
     }
   }
+  // v60U: the runs that could not carry a batch yield — floor-day averages applied, flagged
+  _v60uEst.forEach(e => {
+    const c = cell(e.d, e.fl);
+    const att = (c.working || []).filter(w => !w.estimated);
+    const sumD = att.reduce((a, w) => a + (+w.dprDayL || 0), 0), sumP = att.reduce((a, w) => a + (+w.packableDayL || 0), 0);
+    const share = sumD > 0 ? Math.min(1, sumP / sumD) : 0;
+    const mg = sumP > 0 ? att.reduce((a, w) => a + (+w.avgMg || 0) * (+w.packableDayL || 0), 0) / sumP : 0;
+    const packDayL = e.dD * share, outKg = packDayL * mg / 10;
+    c.num += outKg; if (e.bn) c.batches += 1;
+    c.working.push({ batch: e.bn || '', avgMg: +mg.toFixed(2), weightBasis: att.length ? 'floor-day average' : null, estimated: true, reason: e.reason + (att.length ? '' : ' — no attributed batch on this floor-day to average from, 0 kg'),
+      dprDayL: +e.dD.toFixed(2), dprToDateL: null, packableSharePct: +(share * 100).toFixed(1), packableDayL: +packDayL.toFixed(3), outputKg: +outKg.toFixed(1) });
+  });
   // net material per cell
   Object.values(grid).forEach(fls => Object.values(fls).forEach(c => {
     const m = c.material;

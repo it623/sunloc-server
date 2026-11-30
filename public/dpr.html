@@ -499,7 +499,7 @@ input[type=number] { -moz-appearance:textfield; appearance:textfield; }
   </div>
 </div>
 <div id="nav">
-  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60T</small></div>
+  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60U</small></div>
   <div class="ntabs">
     <div class="ntab on" onclick="go('entry')">✏ Data Entry</div>
     <div class="ntab" onclick="go('analytics')">📊 Analytics</div>
@@ -634,6 +634,7 @@ input[type=number] { -moz-appearance:textfield; appearance:textfield; }
     <div class="card"><div class="card-title">Re-Sort by Root Cause</div><div class="chart-wrap"><canvas id="ch-rs"></canvas></div></div>
   </div>
   <div class="card"><div class="card-title">Machine-wise Summary</div><div id="mcSummaryTable"></div></div>
+  <div class="card"><div class="card-title">Downtime narrative — department-wise, with the shift remarks</div><div id="dtNarrative"></div></div>   <!-- v60U -->
 </div>
 
 <!-- ═══ TRENDS ═══════════════════════════════════════════ -->
@@ -2173,8 +2174,9 @@ async function fetchDayFromServer(fl, d){
   if(!serverUrl) return null;
   // Don't fetch if this floor/date has a pending (unsaved) save in the queue
   if(_dprPendingSaves.has(fl+'|'+d)) return null;
-  // Don't fetch for 10 seconds after user saved — prevents server returning stale data
-  if((Date.now() - _dprLastSaveTime) < 120000) return null;
+  // Don't fetch for 120 seconds after user saved — prevents server returning stale data.
+  // v60U: only for the floor-day that was saved (other days are safe to refresh — reports need them current).
+  if((Date.now() - _dprLastSaveTime) < 120000 && (!_dprLastSaveKey || _dprLastSaveKey === fl+'|'+d)) return null;
   try{
     const r=await fetch(serverUrl+'/api/dpr/'+encodeURIComponent(fl)+'/'+d, {signal:AbortSignal.timeout(6000)});
     if(!r.ok) return null;
@@ -2229,19 +2231,28 @@ async function syncDateRangeFromServer(floors, fromDate, toDate) {
       if (!r.ok) return (c ? c.dates : []);
       const j = await r.json();
       if (!j.ok || !Array.isArray(j.dates)) return (c ? c.dates : []);
-      _dprDatesListCache[fl] = { dates: j.dates, ts: Date.now() };
+      _dprDatesListCache[fl] = { dates: j.dates, ts: Date.now(), revs: (j.revs && typeof j.revs === 'object') ? j.revs : null };   // v60U: revs
       return j.dates;
     } catch (e) {
       console.warn('[DPR sync] dates list failed for', fl, e?.message);
       return (c ? c.dates : []);
     }
   };
-  const lists = await Promise.all(floors.map(fl => listFor(fl).then(dates => ({fl, dates}))));
+  const lists = await Promise.all(floors.map(fl => listFor(fl).then(dates => ({fl, dates, revs: (_dprDatesListCache[fl] || {}).revs || null}))));
   const targets = []; // {fl, d}
-  for (const {fl, dates} of lists) {
+  for (const {fl, dates, revs} of lists) {
     for (const d of dates) {
       if (d < fromDate || d > toDate) continue;
-      if (_dprLsGet(skey(fl, d))) continue;
+      const localRaw = _dprLsGet(skey(fl, d));
+      if (localRaw) {
+        // v60U (Ishan, 29 Nov): a cached day was NEVER refreshed, however many shifts had been saved since — Analytics
+        // "This Month" for MC27 read 397.75 L against 520.80 L on the live Plant Report. Re-pull any day whose server
+        // revision differs from the cached copy's (or whose revision the server did not report).
+        let localRev = null; try { localRev = JSON.parse(localRaw)._rev; } catch (_) {}
+        const srvRev = revs ? revs[d] : undefined;
+        if (srvRev !== undefined && localRev !== null && localRev !== undefined && Number(localRev) === Number(srvRev)) continue;
+        if (_dprPendingSaves.has(fl + '|' + d)) continue;
+      }
       targets.push({fl, d});
     }
   }
@@ -4019,6 +4030,34 @@ async function renderAnalytics(){
   const _dayByFloorToday = {};
   _aggFloors.forEach(_f => { _dayByFloorToday[_f] = loadDay(_f, d); });
 
+  // ═══ v60U (Ishan, 29 Nov, item 2): the Analytics tab showed downtime only as minutes per department — the WHY
+  // (the shift remarks keyed to machine + shift on the Data Entry page) never reached it. Collect every
+  // machine-shift in scope with its department minutes and the remarks logged against that machine and shift.
+  const _narDates = isRange ? dates : [d];
+  const _narRows = [];
+  _narDates.forEach(date => {
+    _aggFloors.forEach(_f => {
+      const dayN = isRange ? loadDay(_f, date) : (_dayByFloorToday[_f] || loadDay(_f, date));
+      const remsN = (dayN && dayN.remarks) || [];
+      mcs.filter(mc => mc._fl === _f).forEach(mc => {
+        SHIFTS.forEach(sh => {
+          const m = migrateMachineData(((dayN.shifts || {})[sh] || {}).machines?.[mc.id] || blankMachine());
+          const cats = {}; let tot = 0;
+          DT_CATS.forEach(c => { const v = parseFloat(m[c] || 0) || 0; cats[c] = v; tot += v; });
+          const rem = remsN.filter(r => r && String(r.mc || '') === mc.id && String(r.shift || '') === sh && String(r.text || '').trim()).map(r => String(r.text).trim());
+          if (tot > 0 || rem.length) _narRows.push({ date, floor: _f, mc: mc.id, sh, cats, tot, rem });
+        });
+      });
+    });
+  });
+  window._v60uNarRows = _narRows;   // for the xlsx export
+  // department → remark lines (deduped, most-recent first) for the DT % chart tooltip and the roll-up
+  const _narByDept = {};
+  DT_CATS.forEach(c => { _narByDept[c] = { min: 0, slots: 0, rem: [] }; });
+  _narRows.slice().sort((a, b) => (b.date + b.sh).localeCompare(a.date + a.sh)).forEach(r => {
+    DT_CATS.forEach(c => { if (r.cats[c] > 0) { const e = _narByDept[c]; e.min += r.cats[c]; e.slots++; r.rem.forEach(t => { const line = `${r.mc} ${r.sh}${isRange ? ' ' + r.date.slice(5) : ''}: ${t}`; if (!e.rem.includes(line)) e.rem.push(line); }); } });
+  });
+
   // v41ZC #1: per-machine production for the active scope. In 'today' mode = selected date `d`;
   // in any range mode = the range aggregate from mcStats. This is what every chart/table below
   // now reads, so the RANGE buttons actually change the displayed data.
@@ -4079,7 +4118,9 @@ async function renderAnalytics(){
       borderRadius:4,
     }]
   },options:{...chartOpts(),plugins:{...chartOpts().plugins,
-    tooltip:{callbacks:{label:ctx=>`${ctx.parsed.y}% (${dtCats[DT_CATS[ctx.dataIndex]]} min / ${DT_MAX_MINS*dtDayCount} min)`}}},
+    tooltip:{callbacks:{label:ctx=>`${ctx.parsed.y}% (${dtCats[DT_CATS[ctx.dataIndex]]} min / ${DT_MAX_MINS*dtDayCount} min)`,
+      // v60U: the remarks logged against the machine-shifts that carried this department's downtime
+      afterBody:items=>{ const e=_narByDept[DT_CATS[items[0].dataIndex]]||{rem:[]}; const l=e.rem.slice(0,5).map(t=>'• '+(t.length>90?t.slice(0,88)+'…':t)); if(e.rem.length>5) l.push(`… ${e.rem.length-5} more — see Downtime narrative below`); return l.length?['',...l]:['','(no remarks logged for these machine-shifts)']; }}}},
     scales:{y:{min:0,max:Math.max(20,Math.ceil(Math.max(...DT_CATS.map(c=>dtPcts[c]))/5)*5),
       ticks:{color:'#7a8ba8',callback:v=>v+'%'},grid:{color:'rgba(255,255,255,0.04)'}},
       x:{ticks:{color:'#7a8ba8'},grid:{display:false}}}}});
@@ -4161,6 +4202,30 @@ async function renderAnalytics(){
     <td class="mono">${totRs>0?`<span style="color:var(--red)">${totRs.toFixed(2)}</span>`:'—'}</td>
   </tr></tfoot></table></div>`;
   document.getElementById('mcSummaryTable').innerHTML=html;
+  // ═══ v60U: Downtime narrative ═══
+  (function(){
+    const el=document.getElementById('dtNarrative'); if(!el) return;
+    const fmtCats=c=>DT_CATS.filter(k=>c[k]>0).map(k=>`${DT_LABELS[k]} ${c[k]}`).join(' · ')||'—';
+    const totMin=DT_CATS.reduce((s,c)=>s+_narByDept[c].min,0);
+    let h=`<div class="tbl-mobile-wrap"><table class="data-table"><thead><tr><th>Department</th><th>Minutes</th><th>Share</th><th>Machine-shifts</th><th>What was logged (machine · shift${isRange?' · date':''}: remark)</th></tr></thead><tbody>`;
+    DT_CATS.slice().sort((a,b)=>_narByDept[b].min-_narByDept[a].min).forEach(c=>{
+      const e=_narByDept[c]; if(e.min<=0) return;
+      const lines=e.rem.slice(0,6).map(t=>`<div style="padding:1px 0">${esc(t)}</div>`).join('')+(e.rem.length>6?`<div style="color:var(--t3)">… ${e.rem.length-6} more in the table below</div>`:'')||'<span style="color:var(--t3)">no remark logged against these machine-shifts</span>';
+      h+=`<tr><td style="font-weight:600">${DT_LABELS[c]}</td><td class="mono">${e.min}</td><td class="mono">${totMin>0?(e.min/totMin*100).toFixed(0)+'%':'—'}</td><td class="mono">${e.slots}</td><td style="font-size:11px;line-height:1.35">${lines}</td></tr>`;
+    });
+    if(totMin<=0) h+=`<tr><td colspan="5" style="color:var(--t3)">No downtime recorded in this scope.</td></tr>`;
+    h+=`</tbody></table></div>`;
+    const rows=_narRows.slice().sort((a,b)=>(b.date+a.mc+a.sh).localeCompare(a.date+b.mc+b.sh)||a.mc.localeCompare(b.mc)||a.sh.localeCompare(b.sh));
+    const CAP=400;
+    h+=`<div style="margin-top:12px;font-size:10px;color:var(--t3);letter-spacing:.06em;text-transform:uppercase">Machine-shift detail — ${rows.length} entr${rows.length===1?'y':'ies'} with downtime or a remark${rows.length>CAP?` (first ${CAP} shown — narrow the range or export)`:''}</div>`;
+    h+=`<div class="tbl-mobile-wrap"><table class="data-table"><thead><tr>${isRange?'<th>Date</th>':''}${_aggFloors.length>1?'<th>Floor</th>':''}<th>Machine</th><th>Shift</th><th>Downtime (min) by department</th><th>Total</th><th>Shift remark</th></tr></thead><tbody>`;
+    rows.slice(0,CAP).forEach(r=>{
+      h+=`<tr>${isRange?`<td class="mono">${r.date}</td>`:''}${_aggFloors.length>1?`<td style="color:var(--t3)">${esc(String(r.floor))}</td>`:''}<td class="mono">${r.mc}</td><td class="mono">${r.sh}</td><td style="font-size:11px">${fmtCats(r.cats)}</td><td class="mono">${r.tot||'—'}</td><td style="font-size:11px;line-height:1.35">${r.rem.length?r.rem.map(t=>`<div>${esc(t)}</div>`).join(''):'<span style="color:var(--t3)">—</span>'}</td></tr>`;
+    });
+    if(!rows.length) h+=`<tr><td colspan="7" style="color:var(--t3)">Nothing logged.</td></tr>`;
+    h+=`</tbody></table></div><p style="font-size:10px;color:var(--t3);margin-top:6px">Remarks are the Shift Remarks / Issues entries from Data Entry, matched to the same machine and shift as the downtime. A department's lines in the roll-up are the remarks of every machine-shift where that department recorded minutes.</p>`;
+    el.innerHTML=h;
+  })();
   window._anLast = { floor: fl, machine: _mcPick||'', rangeMode, date: d, isRange, elapsedDays, dates: isRange ? dates : [d], rows: _anRows, dtCats, dtPcts, resort: rsMap,
                      totals: { batches: totBatches, tgt: totTarget, prod: totProd, eff: totEff, dt: totDT, rs: totRs } };
 }
@@ -4212,6 +4277,11 @@ function exportAnalyticsXlsx(){
   XLSX.utils.book_append_sheet(wb, _v59xSheetWithHeader([`Downtime by department — ${scope}`, period], ['Department','Minutes','DT % of available'], dtRows, ['TOTAL', dtRows.reduce((s,r)=>s+r[1],0), ''], [16,10,18]), 'Downtime');
   const rsKeys = Object.keys(A.resort||{}).sort((a,b)=>A.resort[b]-A.resort[a]);
   if (rsKeys.length) XLSX.utils.book_append_sheet(wb, _v59xSheetWithHeader([`Re-sort by root cause — ${scope}`, period], ['Root cause','Quantity (L)'], rsKeys.map(k=>[k, r2(A.resort[k])]), ['TOTAL', r2(rsKeys.reduce((s,k)=>s+A.resort[k],0))], [28,14]), 'Re-sort');
+  // v60U: downtime narrative sheet — one row per machine-shift with downtime or a remark
+  { const nr = window._v60uNarRows || [];
+    if (nr.length) XLSX.utils.book_append_sheet(wb, _v59xSheetWithHeader([`Downtime narrative — ${scope}`, period], ['Date','Floor','Machine','Shift',...DT_CATS.map(c=>DT_LABELS[c]+' (min)'),'Total (min)','Shift remark'],
+      nr.slice().sort((a,b)=>(a.date+a.mc+a.sh).localeCompare(b.date+b.mc+b.sh)).map(r=>[r.date, r.floor, r.mc, r.sh, ...DT_CATS.map(c=>r.cats[c]||0), r.tot, r.rem.join(' | ')]),
+      ['TOTAL','','','',...DT_CATS.map(c=>nr.reduce((s,r)=>s+(r.cats[c]||0),0)), nr.reduce((s,r)=>s+r.tot,0), ''], [12,10,9,6,...DT_CATS.map(()=>11),11,70]), 'DT narrative'); }
   const fn = `DPR_Analytics_${A.floor}${A.machine?'_'+A.machine:''}_${A.isRange?A.rangeMode:A.date}.xlsx`;
   XLSX.writeFile(wb, fn); toast('✅ Analytics exported — '+fn,'var(--green)');
 }
