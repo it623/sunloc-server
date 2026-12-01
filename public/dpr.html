@@ -499,7 +499,7 @@ input[type=number] { -moz-appearance:textfield; appearance:textfield; }
   </div>
 </div>
 <div id="nav">
-  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60V</small></div>
+  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60W</small></div>
   <div class="ntabs">
     <div class="ntab on" onclick="go('entry')">✏ Data Entry</div>
     <div class="ntab" onclick="go('analytics')">📊 Analytics</div>
@@ -4214,68 +4214,92 @@ async function renderAnalytics(){
     <td class="mono">${totRs>0?`<span style="color:var(--red)">${totRs.toFixed(2)}</span>`:'—'}</td>
   </tr></tfoot></table></div>`;
   document.getElementById('mcSummaryTable').innerHTML=html;
-  // ═══ v60V (Ishan, 1 Dec): Downtime narrative, summarised — department → defect (classified from the remark text)
-  // → machine, with drill-down. The v60U version listed every machine-shift and was unusable at floor scope.
+  // ═══ v60W (Ishan, 1 Dec, second pass): Downtime narrative as department CARDS with defect bars, then a
+  // machine × shift (floor scope) or date × shift (machine scope) matrix on a defect, then the entries behind
+  // any row, column or cell. (v60V's text-heavy table and shift-by-shift listing retired.)
   (function(){
     const el=document.getElementById('dtNarrative'); if(!el) return;
-    const DEPT=c=>DT_LABELS[c]||c;
-    // classify a remark into defect heads (several may apply); the rules are plain regexes on the upper-cased text
+    const DEPT=c=>DT_LABELS[c]||c, COL=c=>CHART_COLORS[DT_CATS.indexOf(c)%CHART_COLORS.length];
     const classify=txt=>{ const T=String(txt||'').toUpperCase(); const out=[]; DT_DEFECT_RULES.forEach(([name,re])=>{ if(re.test(T) && !out.includes(name)) out.push(name); }); return out; };
-    // per row: defects of its remark(s); per dept: minutes split equally across the row's defects
-    _narRows.forEach(r=>{ r.defects = r.rem.length ? (classify(r.rem.join(' ')).length ? classify(r.rem.join(' ')) : ['Other (unclassified remark)']) : ['No remark logged']; });
-    const byDept={};
-    DT_CATS.forEach(c=>{ byDept[c]={min:0,slots:0,defects:{}}; });
+    _narRows.forEach(r=>{ const cl=r.rem.length?classify(r.rem.join(' ')):[]; r.defects = r.rem.length ? (cl.length?cl:['Other (unclassified remark)']) : ['No remark logged']; });
+    const byDept={}; DT_CATS.forEach(c=>{ byDept[c]={min:0,slots:0,defects:{}}; });
     _narRows.forEach((r,ri)=>{ DT_CATS.forEach(c=>{ const m=r.cats[c]||0; if(m<=0) return; const e=byDept[c]; e.min+=m; e.slots++; const w=m/r.defects.length; r.defects.forEach(df=>{ const q=e.defects[df]=e.defects[df]||{min:0,rows:[]}; q.min+=w; q.rows.push(ri); }); }); });
     const totMin=DT_CATS.reduce((s,c)=>s+byDept[c].min,0);
     window._v60vNar={rows:_narRows, byDept, isRange, floors:_aggFloors, mcPick:_mcPick||null};
-    const chip=(c,df,share)=>`<span class="v60v-chip" data-dept="${c}" data-def="${esc(df)}" title="click for the date-wise / machine-wise detail" style="display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;border:1px solid var(--line);border-radius:10px;cursor:pointer;font-size:11px;background:var(--s2)">${esc(df)} <b>${share}%</b></span>`;
-    let h=`<div class="tbl-mobile-wrap"><table class="data-table"><thead><tr><th>Department</th><th>Minutes</th><th>Share</th><th>Machine-shifts</th><th>Major defects — share of the department's minutes (click one)</th></tr></thead><tbody>`;
+    const mono='font-family:var(--fc)';
+    const barRow=(c,df,v,max,share,extra)=>`<div class="v60w-def" data-dept="${c}" data-def="${esc(df)}" style="display:grid;grid-template-columns:minmax(0,1fr) 44px 40px;gap:8px;align-items:center;padding:5px 6px;border-radius:7px;cursor:pointer" title="click for the machine / shift breakdown"${extra||''}>
+        <div><div style="font-size:12px;line-height:1.25;margin-bottom:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(df)}</div><div style="height:7px;border-radius:4px;background:var(--s3)"><div style="height:7px;border-radius:4px;width:${Math.max(2,Math.round(v/max*100))}%;background:${COL(c)};opacity:.85"></div></div></div>
+        <div style="${mono};font-size:12px;text-align:right">${Math.round(v)}</div><div style="${mono};font-size:11px;text-align:right;color:var(--t3)">${share}%</div></div>`;
+    let h=`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px">`;
     DT_CATS.slice().sort((a,b)=>byDept[b].min-byDept[a].min).forEach(c=>{
       const e=byDept[c]; if(e.min<=0) return;
-      const defs=Object.entries(e.defects).sort((a,b)=>b[1].min-a[1].min);
-      const top=defs.slice(0,6), rest=defs.slice(6).reduce((s,[,v])=>s+v.min,0);
-      h+=`<tr><td style="font-weight:600">${DEPT(c)}</td><td class="mono">${Math.round(e.min)}</td><td class="mono">${totMin>0?(e.min/totMin*100).toFixed(0)+'%':'—'}</td><td class="mono">${e.slots}</td><td>${top.map(([df,v])=>chip(c,df,(v.min/e.min*100).toFixed(0))).join('')}${rest>0?`<span style="font-size:10.5px;color:var(--t3)">+ ${defs.length-6} more (${(rest/e.min*100).toFixed(0)}%)</span>`:''}</td></tr>`;
+      const defs=Object.entries(e.defects).sort((a,b)=>b[1].min-a[1].min), max=defs.length?defs[0][1].min:1;
+      const top=defs.slice(0,5), rest=defs.slice(5), restMin=rest.reduce((s,[,v])=>s+v.min,0);
+      h+=`<div style="border:1px solid var(--line);border-radius:12px;background:var(--s1,var(--s2));overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.06)">
+        <div style="padding:10px 12px 8px;border-top:4px solid ${COL(c)};display:flex;align-items:baseline;justify-content:space-between;gap:8px">
+          <div><div style="font-size:14px;font-weight:700">${DEPT(c)}</div><div style="font-size:10.5px;color:var(--t3)">${e.slots} machine-shift${e.slots===1?'':'s'}</div></div>
+          <div style="text-align:right"><div style="${mono};font-size:20px;font-weight:700;line-height:1">${Math.round(e.min).toLocaleString('en-IN')}<span style="font-size:10px;font-weight:400;color:var(--t3)"> min</span></div><div style="font-size:11px;color:var(--t3)">${totMin>0?(e.min/totMin*100).toFixed(0):'—'}% of all downtime</div></div>
+        </div>
+        <div style="padding:4px 6px 8px">${top.map(([df,v])=>barRow(c,df,v,max,(v/e.min*100).toFixed(0))).join('')}
+        ${rest.length?`<div class="v60w-more" data-dept="${c}" style="display:grid;grid-template-columns:minmax(0,1fr) 44px 40px;gap:8px;align-items:center;padding:5px 6px;border-radius:7px;cursor:pointer;color:var(--t2)" title="click to list them">
+            <div><div style="font-size:12px;margin-bottom:3px">▸ ${rest.length} other head${rest.length===1?'':'s'}</div><div style="height:7px;border-radius:4px;background:var(--s3)"><div style="height:7px;border-radius:4px;width:${Math.max(2,Math.round(restMin/max*100))}%;background:${COL(c)};opacity:.35"></div></div></div>
+            <div style="${mono};font-size:12px;text-align:right">${Math.round(restMin)}</div><div style="${mono};font-size:11px;text-align:right;color:var(--t3)">${(restMin/e.min*100).toFixed(0)}%</div></div>
+          <div class="v60w-rest" data-dept="${c}" style="display:none">${rest.map(([df,v])=>barRow(c,df,v,max,(v/e.min*100).toFixed(0))).join('')}</div>`:''}
+        </div></div>`;
     });
-    if(totMin<=0) h+=`<tr><td colspan="5" style="color:var(--t3)">No downtime recorded in this scope.</td></tr>`;
-    h+=`</tbody></table></div>`;
-    h+=`<div id="dtNarDrill" style="margin-top:12px"></div>`;
+    h+=`</div>`;
+    if(totMin<=0) h=`<div style="color:var(--t3);font-size:12px">No downtime recorded in this scope.</div>`;
+    h+=`<div id="dtNarDrill" style="margin-top:14px"></div><div id="dtNarDetail" style="margin-top:10px"></div>`;
     el.innerHTML=h;
-    // ── drill-down renderers ──
-    const drill=document.getElementById('dtNarDrill');
-    const fmtDefs=r=>r.defects.join(', ');
-    const byDateMachine=(rows,c)=>{ const g={}; rows.forEach(r=>{ const k=r.date+'|'+r.mc; const q=g[k]=g[k]||{date:r.date,mc:r.mc,floor:r.floor,shifts:[],min:0,rem:[]}; q.shifts.push(r.sh); q.min+=r.cats[c]||0; r.rem.forEach(t=>{ if(!q.rem.includes(t)) q.rem.push(t); }); }); return Object.values(g).sort((a,b)=>b.date.localeCompare(a.date)||a.mc.localeCompare(b.mc)); };
+    el.querySelectorAll('.v60w-more').forEach(m=>m.addEventListener('click',()=>{ const r=el.querySelector(`.v60w-rest[data-dept="${m.dataset.dept}"]`); const open=r.style.display!=='none'; r.style.display=open?'none':'block'; m.firstElementChild.firstElementChild.textContent=(open?'▸ ':'▾ ')+m.firstElementChild.firstElementChild.textContent.slice(2); }));
+    const drill=document.getElementById('dtNarDrill'), detail=document.getElementById('dtNarDetail');
+    const heat=(v,max,c)=>v>0?`background:${COL(c)}${Math.round(25+55*Math.min(1,v/max)).toString(16).padStart(2,'0')}`:'';
+    const sectionHead=t=>`<div style="font-size:10px;color:var(--t3);letter-spacing:.06em;text-transform:uppercase;margin:0 0 6px">${t}</div>`;
+    // level 2: the entries behind a row / column / cell
+    const showDetail=(title,rows,c)=>{
+      rows=rows.slice().sort((a,b)=>b.date.localeCompare(a.date)||a.mc.localeCompare(b.mc)||a.sh.localeCompare(b.sh));
+      let x=sectionHead(title+' · '+Math.round(rows.reduce((s,r)=>s+(r.cats[c]||0),0))+' min · '+rows.length+' entr'+(rows.length===1?'y':'ies'));
+      x+=`<div class="tbl-mobile-wrap"><table class="data-table"><thead><tr><th>Date</th>${_aggFloors.length>1?'<th>Floor</th>':''}<th>Machine</th><th>Shift</th><th>${DEPT(c)} min</th><th>Other depts that shift</th><th>Remark</th></tr></thead><tbody>`;
+      rows.forEach(r=>{ const others=DT_CATS.filter(k=>k!==c&&r.cats[k]>0).map(k=>DEPT(k)+' '+r.cats[k]).join(' · ');
+        x+=`<tr><td style="${mono}">${r.date}</td>${_aggFloors.length>1?`<td style="color:var(--t3)">${esc(String(r.floor))}</td>`:''}<td style="${mono}">${r.mc}</td><td style="${mono}">${r.sh}</td><td style="${mono}"><b>${r.cats[c]||0}</b></td><td style="font-size:11px;color:var(--t3)">${others||'—'}</td><td style="font-size:11.5px;line-height:1.35">${r.rem.length?r.rem.map(t=>`<div>${esc(t)}</div>`).join(''):'<span style="color:var(--t3)">— no remark —</span>'}</td></tr>`; });
+      x+=`</tbody></table></div>`;
+      detail.innerHTML=x; detail.scrollIntoView({behavior:'smooth',block:'nearest'});
+    };
+    // level 1: matrix on a defect — rows = machines (floor scope) or dates (machine scope), columns = shifts
     const drillDefect=(c,df)=>{
       const q=byDept[c].defects[df]; if(!q) return;
-      const rows=byDateMachine(q.rows.map(i=>_narRows[i]),c);
-      let x=`<div style="font-size:10px;color:var(--t3);letter-spacing:.06em;text-transform:uppercase;margin-bottom:6px">${DEPT(c)} — ${esc(df)} · ${Math.round(q.min)} min attributed · ${rows.length} date-machine entr${rows.length===1?'y':'ies'}</div>`;
-      x+=`<div class="tbl-mobile-wrap"><table class="data-table"><thead><tr><th>Date</th>${_aggFloors.length>1?'<th>Floor</th>':''}<th>Machine</th><th>Shifts</th><th>${DEPT(c)} min (those shifts)</th><th>Remarks logged</th></tr></thead><tbody>`;
-      rows.forEach(r=>{ x+=`<tr><td class="mono">${r.date}</td>${_aggFloors.length>1?`<td style="color:var(--t3)">${esc(String(r.floor))}</td>`:''}<td class="mono">${r.mc}</td><td class="mono">${r.shifts.join(' ')}</td><td class="mono">${Math.round(r.min)}</td><td style="font-size:11px;line-height:1.35">${r.rem.map(t=>`<div>${esc(t)}</div>`).join('')}</td></tr>`; });
-      x+=`</tbody></table></div><p style="font-size:10px;color:var(--t3);margin-top:6px">Minutes here are the department's full minutes of the shifts where this defect was logged; where a remark names several defects the department total in the table above is split equally between them.</p>`;
-      drill.innerHTML=x; drill.scrollIntoView({behavior:'smooth',block:'nearest'});
+      const rows=q.rows.map(i=>_narRows[i]); const byDate=!!_mcPick;
+      const keyOf=r=>byDate?r.date:r.mc;
+      const keys=Array.from(new Set(rows.map(keyOf))).sort((a,b)=>byDate?b.localeCompare(a):a.localeCompare(b,undefined,{numeric:true}));
+      const cellMin=(k,sh)=>rows.filter(r=>keyOf(r)===k&&(!sh||r.sh===sh)).reduce((s,r)=>s+(r.cats[c]||0),0);
+      const cellN=(k,sh)=>rows.filter(r=>keyOf(r)===k&&(!sh||r.sh===sh)).length;
+      const colTot=sh=>rows.filter(r=>!sh||r.sh===sh).reduce((s,r)=>s+(r.cats[c]||0),0);
+      const max=Math.max(1,...keys.flatMap(k=>SHIFTS.map(sh=>cellMin(k,sh))));
+      let x=sectionHead(`${DEPT(c)} — ${esc(df)} · ${Math.round(q.min)} min attributed · click a ${byDate?'date':'machine'}, a shift or a cell for the entries`);
+      x+=`<div class="tbl-mobile-wrap"><table class="data-table" style="max-width:720px"><thead><tr><th>${byDate?'Date':'Machine'}</th>${SHIFTS.map(sh=>`<th class="v60w-col" data-sh="${sh}" style="text-align:center;cursor:pointer" title="all ${byDate?'dates':'machines'}, shift ${sh}">Shift ${sh}</th>`).join('')}<th style="text-align:right">Total</th><th style="text-align:right">Entries</th></tr></thead><tbody>`;
+      keys.forEach(k=>{ x+=`<tr><td class="v60w-row" data-k="${esc(k)}" style="${mono};cursor:pointer;font-weight:600" title="all shifts">${esc(k)}</td>${SHIFTS.map(sh=>{ const v=cellMin(k,sh); return `<td class="v60w-cell" data-k="${esc(k)}" data-sh="${sh}" style="${mono};text-align:center;cursor:${v>0?'pointer':'default'};${heat(v,max,c)}">${v>0?v:'<span style=\"color:var(--t3)\">·</span>'}</td>`; }).join('')}<td style="${mono};text-align:right"><b>${cellMin(k)}</b></td><td style="${mono};text-align:right;color:var(--t3)">${cellN(k)}</td></tr>`; });
+      x+=`<tr style="background:var(--s3);font-weight:700"><td>TOTAL</td>${SHIFTS.map(sh=>`<td style="${mono};text-align:center">${colTot(sh)}</td>`).join('')}<td style="${mono};text-align:right">${colTot()}</td><td style="${mono};text-align:right">${rows.length}</td></tr></tbody></table></div>`;
+      x+=`<p style="font-size:10px;color:var(--t3);margin-top:6px">Cells are the department's minutes of the shifts where this defect was logged; a remark naming several defects splits its minutes equally between them in the cards above.</p>`;
+      drill.innerHTML=x; detail.innerHTML=''; drill.scrollIntoView({behavior:'smooth',block:'nearest'});
+      const lbl=k=>byDate?k:k;
+      drill.querySelectorAll('.v60w-row').forEach(t=>t.addEventListener('click',()=>showDetail(`${DEPT(c)} — ${df} — ${lbl(t.dataset.k)}, all shifts`,rows.filter(r=>keyOf(r)===t.dataset.k),c)));
+      drill.querySelectorAll('.v60w-col').forEach(t=>t.addEventListener('click',()=>showDetail(`${DEPT(c)} — ${df} — shift ${t.dataset.sh}, all ${byDate?'dates':'machines'}`,rows.filter(r=>r.sh===t.dataset.sh),c)));
+      drill.querySelectorAll('.v60w-cell').forEach(t=>t.addEventListener('click',()=>{ const rs=rows.filter(r=>keyOf(r)===t.dataset.k&&r.sh===t.dataset.sh); if(rs.length) showDetail(`${DEPT(c)} — ${df} — ${lbl(t.dataset.k)}, shift ${t.dataset.sh}`,rs,c); }));
     };
-    const drillDay=(date,c)=>{
-      const rows=_narRows.filter(r=>r.date===date && (r.cats[c]||0)>0);
-      let x=`<div style="font-size:10px;color:var(--t3);letter-spacing:.06em;text-transform:uppercase;margin-bottom:6px">${date} — ${DEPT(c)} · ${Math.round(rows.reduce((s,r)=>s+r.cats[c],0))} min</div>`;
-      x+=`<div class="tbl-mobile-wrap"><table class="data-table"><thead><tr><th>Machine</th><th>Shift</th><th>${DEPT(c)} min</th><th>Defects</th><th>Remark</th></tr></thead><tbody>`;
-      rows.sort((a,b)=>a.mc.localeCompare(b.mc)||a.sh.localeCompare(b.sh)).forEach(r=>{ x+=`<tr><td class="mono">${r.mc}</td><td class="mono">${r.sh}</td><td class="mono">${r.cats[c]}</td><td style="font-size:11px">${esc(fmtDefs(r))}</td><td style="font-size:11px;line-height:1.35">${r.rem.length?r.rem.map(t=>`<div>${esc(t)}</div>`).join(''):'<span style="color:var(--t3)">—</span>'}</td></tr>`; });
-      if(!rows.length) x+=`<tr><td colspan="5" style="color:var(--t3)">Nothing logged.</td></tr>`;
-      x+=`</tbody></table></div>`;
-      document.getElementById('dtNarDayDrill').innerHTML=x;
-    };
-    el.querySelectorAll('.v60v-chip').forEach(ch=>ch.addEventListener('click',()=>{ el.querySelectorAll('.v60v-chip').forEach(o=>o.style.background='var(--s2)'); ch.style.background='var(--amber-bg,rgba(255,171,0,.18))'; drillDefect(ch.dataset.dept,ch.dataset.def); }));
+    el.querySelectorAll('.v60w-def').forEach(ch=>ch.addEventListener('click',()=>{ el.querySelectorAll('.v60w-def').forEach(o=>o.style.background=''); ch.style.background='var(--s3)'; drillDefect(ch.dataset.dept,ch.dataset.def); }));
     if(_mcPick){
-      // machine scope: day-wise stacked bars per department; click a bar segment for that day's detail
+      // machine scope: day × department bars first; a bar segment → that day's shifts for the department
       const dates=Array.from(new Set(_narRows.map(r=>r.date))).sort();
       if(dates.length){
-        drill.innerHTML=`<div style="font-size:10px;color:var(--t3);letter-spacing:.06em;text-transform:uppercase;margin-bottom:6px">${esc(_mcPick)} — downtime by day and department (click a bar for the shifts and remarks of that day)</div><div style="height:260px"><canvas id="dtNarChart"></canvas></div><div id="dtNarDayDrill" style="margin-top:10px"></div>`;
-        const dsets=DT_CATS.filter(c=>byDept[c].min>0).map((c,i)=>({ label:DEPT(c), _cat:c, data:dates.map(dt=>_narRows.filter(r=>r.date===dt).reduce((s,r)=>s+(r.cats[c]||0),0)), backgroundColor:CHART_COLORS[DT_CATS.indexOf(c)%CHART_COLORS.length] }));
+        drill.innerHTML=sectionHead(`${esc(_mcPick)} — downtime by day and department · click a bar segment for that day's shifts and remarks, or a defect above for its date × shift matrix`)+`<div style="height:260px"><canvas id="dtNarChart"></canvas></div>`;
+        const dsets=DT_CATS.filter(c=>byDept[c].min>0).map(c=>({ label:DEPT(c), _cat:c, data:dates.map(dt=>_narRows.filter(r=>r.date===dt).reduce((s,r)=>s+(r.cats[c]||0),0)), backgroundColor:COL(c) }));
         newChart('dtNarChart',{ type:'bar', data:{ labels:dates.map(dt=>dt.slice(5)), datasets:dsets },
           options:{ responsive:true, maintainAspectRatio:false, scales:{ x:{stacked:true}, y:{stacked:true, title:{display:true,text:'minutes'}} },
             plugins:{ legend:{position:'bottom'}, tooltip:{ callbacks:{ label:ctx=>`${ctx.dataset.label}: ${ctx.parsed.y} min` } } },
-            onClick:(ev,els)=>{ if(!els.length) return; const e=els[0]; drillDay(dates[e.index], dsets[e.datasetIndex]._cat); } } });
+            onClick:(ev,els)=>{ if(!els.length) return; const e=els[0]; const dt=dates[e.index], c=dsets[e.datasetIndex]._cat; showDetail(`${esc(_mcPick)} — ${DEPT(c)} — ${dt}`,_narRows.filter(r=>r.date===dt&&(r.cats[c]||0)>0),c); } } });
       } else drill.innerHTML=`<div style="color:var(--t3);font-size:11px">No downtime in the range for this machine.</div>`;
     } else {
-      drill.innerHTML=`<div style="color:var(--t3);font-size:11px">Click a defect above for its date-wise and machine-wise detail.</div>`;
+      drill.innerHTML=`<div style="color:var(--t3);font-size:11.5px">Click a defect bar above for its machine × shift breakdown.</div>`;
     }
   })();
   window._anLast = { floor: fl, machine: _mcPick||'', rangeMode, date: d, isRange, elapsedDays, dates: isRange ? dates : [d], rows: _anRows, dtCats, dtPcts, resort: rsMap,
