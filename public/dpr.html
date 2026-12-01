@@ -499,7 +499,7 @@ input[type=number] { -moz-appearance:textfield; appearance:textfield; }
   </div>
 </div>
 <div id="nav">
-  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60W</small></div>
+  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60Y</small></div>
   <div class="ntabs">
     <div class="ntab on" onclick="go('entry')">✏ Data Entry</div>
     <div class="ntab" onclick="go('analytics')">📊 Analytics</div>
@@ -993,16 +993,31 @@ const SHIFTS = ['A','B','C'];
 const DT_CATS = ['proc','mech','elec','gpr','hvac','dw'];
 const DT_LABELS = {proc:'Process',mech:'Mech',elec:'Elect',gpr:'GPR',hvac:'HVAC',dw:'Dish Wash'};
 
-// v60V: defect heads for the downtime narrative — a remark is classified by these patterns (several may apply)
+// v60V/v60X: defect heads for the downtime narrative — [head, pattern, department]. A remark is matched against every
+// pattern; a department's minutes are attributed only to the heads of ITS OWN category (Ishan, 1 Dec: machine parts →
+// Mech; power / motors / blowers → Elect; tanks, gelatine, colour, viscosity → GPR; weight, separation, oil spot → Process;
+// AHU, dehumidifier, chiller, room temp / RH, air curtain → HVAC; 1 Dec 12:16: wet capsule + cutting → Process, pump + dish drive → Elect). A remark with no head of that department lands in "Not specified".
 const DT_DEFECT_RULES = [
-  ['Micro bubble', /MICRO\s*BUBBLE|BUBBLE/], ['Oil spot', /OIL\s*SPOT/], ['Colour variation', /COLOU?R\s*(VARIATION|MIX|CHANGE)/],
-  ['Avg weight', /AVG\.?\s*W(EIGH)?T|WEIGHT/], ['Tank not available / change', /TANK\s+NOT\s+AVAIL|T\.?\s*TANK\s+CHANGE|NEW\s+T\.?\s*TANK|TANK\s+CHANGE/],
-  ['Rough cutting', /R\s*\/?\s*CUTTING|ROUGH\s*CUT|CUTTING\s*PROB/], ['Dish wash', /DISH\s*WASH|D\/W/], ['Dipping', /DIPPING|DOUBLE\s*DIP|SHORT\s*DIP/],
-  ['Wet capsule', /WET\s*CAPS/], ['Elevator', /ELEV/], ['Pin bar', /PIN\s*BAR/], ['Feeding', /FEED/], ['Belt', /BELT/], ['Pump', /PUMP/],
-  ['Blower / trip', /BLOWER|TRIP/], ['Power / connection', /POWER|CONNECTION|SWITCH/], ['Air curtain', /AIR\s*CURTAIN/], ['Jacket temp', /JACKET/],
-  ['Stripping', /STRIP/], ['Dome / scratch', /DOME|SCRATCH/], ['Joining', /JOIN/], ['Bearing', /BEARING/], ['Pusher / table', /PUSHER|TABLE/],
-  ['Overlap / height', /OVERLAP|HEIGHT/], ['Capsule remelt', /REMELT|REMALT/], ['No production', /EMPTY\s*FOUND|NO\s*PRODUCTION/],
-  ['Maintenance', /MAINTENANCE|MAINT\b/], ['Safety', /SAFETY/], ['Pin hole', /PIN\s*HOLE/], ['Dish drive / coupling', /DISH\s*DRIVE|CAPLING|COUPLING/],
+  // Mech
+  ['Feeding', /FEED/, 'mech'], ['Pusher / table', /PUSHER|TABLE/, 'mech'], ['Pin bar / plate', /PIN\s*BAR|PLATE|BAR\s*DROP/, 'mech'], ['Elevator', /ELEV/, 'mech'],
+  ['Belt', /BELT/, 'mech'], ['Bearing', /BEARING/, 'mech'], ['Dish drive / coupling', /DISH\s*DRIVE|CAPLING|COUPLING/, 'elec'], ['Overlap / height setting', /OVERLAP|HEIGHT/, 'mech'],
+  ['Stripping', /STRIP/, 'mech'], ['Dipping mechanism', /DIPPING|DOUBLE\s*DIP|SHORT\s*DIP|DIP\s*PAN/, 'mech'], ['Pump', /PUMP/, 'elec'], ['Cutting / knife', /R\s*\/?\s*CUTTING|ROUGH\s*CUT|CUTTING\s*PROB|KNIFE|UNCUT/, 'proc'],
+  ['Dome / scratch / dent', /DOME|SCRATCH|DENT/, 'mech'], ['Joining', /JOIN/, 'mech'], ['Gear / chain', /GEAR|CHAIN|SPROCKET/, 'mech'], ['Roller / spindle', /ROLLER|SPINDLE|SHAFT/, 'mech'],
+  ['Maintenance work', /MAINTENANCE|MAINT\b/, 'mech'], ['Safety / guard', /SAFETY|GUARD/, 'mech'],
+  // Elect
+  ['Power / connection', /POWER|CONNECTION|SWITCH|CABLE|WIRE|SUPPLY/, 'elec'], ['Blower / trip', /BLOWER|TRIP/, 'elec'], ['Motor / drive', /MOTOR|VFD|INVERTER|DRIVE\s*(FAULT|TRIP|FAIL)/, 'elec'],
+  ['Heater / sensor', /HEATER|SENSOR|THERMO|PT100/, 'elec'], ['Panel / PLC', /PANEL|PLC|HMI|DISPLAY|RELAY|CONTACTOR/, 'elec'], ['Air curtain', /AIR\s*CURTAIN/, 'hvac'],
+  // GPR
+  ['Tank not available / change', /TANK\s+NOT\s+AVAIL|T\.?\s*TANK\s+CHANGE|NEW\s+T\.?\s*TANK|TANK\s+CHANGE|TANK/, 'gpr'], ['Micro bubble', /MICRO\s*BUBBLE|BUBBLE/, 'gpr'],
+  ['Colour variation / mix', /COLOU?R\s*(VARIATION|MIX)|COLOU?R\b/, 'gpr'], ['Viscosity', /VISCO/, 'gpr'], ['Capsule remelt', /REMELT|REMALT/, 'gpr'], ['Gelatine / solution', /GEL\b|GELATIN|SOLUTION|FOAM/, 'gpr'],
+  // Process
+  ['Avg weight', /AVG\.?\s*W(EIGH)?T|WEIGHT|\bWT\b/, 'proc'], ['Oil spot', /OIL\s*SPOT|OIL\b/, 'proc'], ['Pin hole', /PIN\s*HOLE/, 'proc'], ['Non-separation / loose', /SEPARAT|LOOSE|TELESCOP|CAP\s*BODY/, 'proc'],
+  ['No production / empty', /EMPTY\s*FOUND|NO\s*PRODUCTION|EMPTY/, 'proc'], ['Sticky / soft / drying', /STICK|SOFT|DRYING|DRY\b/, 'proc'],
+  // HVAC
+  ['AHU', /\bAHU\b/, 'hvac'], ['Dehumidifier', /DEHUMID|\bDH\b|D\.H\./, 'hvac'], ['Chiller', /CHILL/, 'hvac'], ['Room temp / RH', /ROOM\s*TEMP|AREA\s*TEMP|HALL\s*TEMP|\bRH\b|HUMID/, 'hvac'],
+  ['Wet capsule', /WET\s*CAPS/, 'proc'], ['Jacket water temp', /JACKET/, 'hvac'],
+  // Dish wash
+  ['Dish wash — colour change', /COLOU?R\s*CHANGE/, 'dw'], ['Dish wash — new batch', /NEW\s*BATCH/, 'dw'], ['Dish wash', /DISH\s*WASH|D\/W/, 'dw'],
 ];
 const RESORT_REASONS = [
   'Colour Mismatch','Size Variation','Cap Body Separation','Dents/Deformity',
@@ -4220,10 +4235,13 @@ async function renderAnalytics(){
   (function(){
     const el=document.getElementById('dtNarrative'); if(!el) return;
     const DEPT=c=>DT_LABELS[c]||c, COL=c=>CHART_COLORS[DT_CATS.indexOf(c)%CHART_COLORS.length];
-    const classify=txt=>{ const T=String(txt||'').toUpperCase(); const out=[]; DT_DEFECT_RULES.forEach(([name,re])=>{ if(re.test(T) && !out.includes(name)) out.push(name); }); return out; };
-    _narRows.forEach(r=>{ const cl=r.rem.length?classify(r.rem.join(' ')):[]; r.defects = r.rem.length ? (cl.length?cl:['Other (unclassified remark)']) : ['No remark logged']; });
+    const classify=txt=>{ const T=String(txt||'').toUpperCase(); const out=[]; DT_DEFECT_RULES.forEach(([name,re,cat])=>{ if(re.test(T) && !out.some(o=>o.name===name)) out.push({name,cat}); }); return out; };
+    // v60X: per department, only that department's heads; a remark with none of them → "Not specified in remark"
+    _narRows.forEach(r=>{ const cl=r.rem.length?classify(r.rem.join(' ')):[]; r.heads={}; r.defects=[];
+      DT_CATS.forEach(c=>{ const own=cl.filter(o=>o.cat===c).map(o=>o.name); r.heads[c]= own.length?own:(r.rem.length?['Not specified in remark']:['No remark logged']); });
+      r.defects=Array.from(new Set(cl.map(o=>o.name))); });
     const byDept={}; DT_CATS.forEach(c=>{ byDept[c]={min:0,slots:0,defects:{}}; });
-    _narRows.forEach((r,ri)=>{ DT_CATS.forEach(c=>{ const m=r.cats[c]||0; if(m<=0) return; const e=byDept[c]; e.min+=m; e.slots++; const w=m/r.defects.length; r.defects.forEach(df=>{ const q=e.defects[df]=e.defects[df]||{min:0,rows:[]}; q.min+=w; q.rows.push(ri); }); }); });
+    _narRows.forEach((r,ri)=>{ DT_CATS.forEach(c=>{ const m=r.cats[c]||0; if(m<=0) return; const e=byDept[c]; e.min+=m; e.slots++; const hs=r.heads[c]; const w=m/hs.length; hs.forEach(df=>{ const q=e.defects[df]=e.defects[df]||{min:0,rows:[]}; q.min+=w; q.rows.push(ri); }); }); });
     const totMin=DT_CATS.reduce((s,c)=>s+byDept[c].min,0);
     window._v60vNar={rows:_narRows, byDept, isRange, floors:_aggFloors, mcPick:_mcPick||null};
     const mono='font-family:var(--fc)';
@@ -4234,17 +4252,17 @@ async function renderAnalytics(){
     DT_CATS.slice().sort((a,b)=>byDept[b].min-byDept[a].min).forEach(c=>{
       const e=byDept[c]; if(e.min<=0) return;
       const defs=Object.entries(e.defects).sort((a,b)=>b[1].min-a[1].min), max=defs.length?defs[0][1].min:1;
-      const top=defs.slice(0,5), rest=defs.slice(5), restMin=rest.reduce((s,[,v])=>s+v.min,0);
+      const top=defs, rest=[], restMin=0;   // v60X: every head of the department is its own row — no "other heads" bucket
       h+=`<div style="border:1px solid var(--line);border-radius:12px;background:var(--s1,var(--s2));overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.06)">
         <div style="padding:10px 12px 8px;border-top:4px solid ${COL(c)};display:flex;align-items:baseline;justify-content:space-between;gap:8px">
           <div><div style="font-size:14px;font-weight:700">${DEPT(c)}</div><div style="font-size:10.5px;color:var(--t3)">${e.slots} machine-shift${e.slots===1?'':'s'}</div></div>
           <div style="text-align:right"><div style="${mono};font-size:20px;font-weight:700;line-height:1">${Math.round(e.min).toLocaleString('en-IN')}<span style="font-size:10px;font-weight:400;color:var(--t3)"> min</span></div><div style="font-size:11px;color:var(--t3)">${totMin>0?(e.min/totMin*100).toFixed(0):'—'}% of all downtime</div></div>
         </div>
-        <div style="padding:4px 6px 8px">${top.map(([df,v])=>barRow(c,df,v,max,(v/e.min*100).toFixed(0))).join('')}
+        <div style="padding:4px 6px 8px">${top.map(([df,v])=>barRow(c,df,v.min,max,(v.min/e.min*100).toFixed(0))).join('')}
         ${rest.length?`<div class="v60w-more" data-dept="${c}" style="display:grid;grid-template-columns:minmax(0,1fr) 44px 40px;gap:8px;align-items:center;padding:5px 6px;border-radius:7px;cursor:pointer;color:var(--t2)" title="click to list them">
             <div><div style="font-size:12px;margin-bottom:3px">▸ ${rest.length} other head${rest.length===1?'':'s'}</div><div style="height:7px;border-radius:4px;background:var(--s3)"><div style="height:7px;border-radius:4px;width:${Math.max(2,Math.round(restMin/max*100))}%;background:${COL(c)};opacity:.35"></div></div></div>
             <div style="${mono};font-size:12px;text-align:right">${Math.round(restMin)}</div><div style="${mono};font-size:11px;text-align:right;color:var(--t3)">${(restMin/e.min*100).toFixed(0)}%</div></div>
-          <div class="v60w-rest" data-dept="${c}" style="display:none">${rest.map(([df,v])=>barRow(c,df,v,max,(v/e.min*100).toFixed(0))).join('')}</div>`:''}
+          <div class="v60w-rest" data-dept="${c}" style="display:none">${rest.map(([df,v])=>barRow(c,df,v.min,max,(v.min/e.min*100).toFixed(0))).join('')}</div>`:''}
         </div></div>`;
     });
     h+=`</div>`;
