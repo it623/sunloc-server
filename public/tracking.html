@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sunloc Tracking Suite v1.0 · build v60Y</title>
+<title>Sunloc Tracking Suite v1.0 · build v60Z</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <!-- v50W: xlsx-js-style is a drop-in superset of SheetJS 0.18 (identical API + cell .s styling).
      Loaded AFTER the cdnjs build so it takes over window.XLSX; if this CDN is unreachable the
@@ -604,7 +604,7 @@ input[type=number]{font-family:var(--mono)}
   <div class="login-card">
     <div class="login-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v60Y</p>
+      <p>Tracking Suite v1.0 · build v60Z</p>
     </div>
     <div class="form-group">
       <label>Select Department / Role</label>
@@ -641,7 +641,7 @@ input[type=number]{font-family:var(--mono)}
 <div id="sidebar">
     <div class="sb-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v60Y</p>
+      <p>Tracking Suite v1.0 · build v60Z</p>
     </div>
     <div class="sb-user">
       <div class="sb-avatar" id="sb-avatar">A</div>
@@ -2507,14 +2507,25 @@ async function pushToServer(endpoint, data){
   }
 }
 
+// v60Z (Rahul, 4 Dec: "wastage entry takes 10 s"): serialising ~10k labels to localStorage ran synchronously on EVERY
+// save; now coalesced — the write happens 400 ms after the last call (and at once when the page is being hidden).
+let _v60zSaveT=null;
 function saveLocal(){
+  if(_v60zSaveT) clearTimeout(_v60zSaveT);
+  _v60zSaveT=setTimeout(_v60zSaveLocalNow,400);
+}
+function _v60zSaveLocalNow(){
+  _v60zSaveT=null;
   try{
     // SCANS and ALERTS: NEVER saved to localStorage
     const toSave={_v:CACHE_VERSION,labels:state.labels,stageClosure:state.stageClosure,wastage:state.wastage,dispatchRecs:state.dispatchRecs};
+    const t0=performance.now();
     localStorage.setItem('sunloc_tracking',JSON.stringify(toSave));
+    const ms=performance.now()-t0; if(ms>500) console.warn('[v60Z] saveLocal took '+Math.round(ms)+' ms');
     trkAuditLog('SAVE', `Tracking data saved — dept: ${currentDept}`);
   }catch(e){}
 }
+window.addEventListener('pagehide',()=>{ if(_v60zSaveT){ clearTimeout(_v60zSaveT); _v60zSaveLocalNow(); } });
 
 function loadState(){
   // SCANS and ALERTS: NEVER loaded from localStorage — always from server only
@@ -5747,6 +5758,7 @@ const DEPT_CONFIG={
 };
 
 function renderDeptScan(dept){
+  const _t60z=performance.now(); setTimeout(()=>{ const ms=performance.now()-_t60z; if(ms>800) console.warn('[v60Z] renderDeptScan '+dept+' took '+Math.round(ms)+' ms'); },0);   // v60Z: visible in the console if a floor PC is slow
   // v45M #4: preserve scroll on a RE-RENDER of the same dept view (wastage save, closure, filter),
   // which previously reset to the top. Detected by the view already being mounted (recent-scans-DEPT
   // present); on fresh navigation it's absent so we leave scroll to the normal top/view-state. Re-apply
@@ -5949,7 +5961,7 @@ function renderDeptScan(dept){
     <div class="tbl-wrap" style="max-height:340px;overflow:auto"><table>
       <thead style="position:sticky;top:0;z-index:3;background:var(--surface2)"><tr><th>Batch</th><th>Shift</th><th>Type</th><th>Qty (L)</th><th>Remark</th><th>Entered By</th><th>Time</th><th>Action</th></tr></thead>
       <tbody>
-      ${state.wastage.filter(w=>w.dept===dept).slice().reverse().map(w=>`<tr id="wrow-${w.id}" data-wbatch="${w.batchNumber.toLowerCase()}">
+      ${(()=>{ const _all=state.wastage.filter(w=>w.dept===dept).slice().reverse(); const _lim=(window._v60zWAll||{})[dept]?_all.length:150; window._v60zWCount=window._v60zWCount||{}; window._v60zWCount[dept]=[_all.length,_lim]; return _all.slice(0,_lim); })().map(w=>`<tr id="wrow-${w.id}" data-wbatch="${w.batchNumber.toLowerCase()}">
         <td class="td-mono fw-bold">${w.batchNumber}</td>
         <td class="text-sm">${['A','B','C'].includes(String(w.shift||'').toUpperCase())?`<span style="display:inline-block;min-width:18px;text-align:center;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--surface);border:1px solid var(--border)">${String(w.shift).toUpperCase()}</span>`:'<span class="text-muted" title="no shift recorded — pre-shift-tracking entry">—</span>'}</td>
         <td><span class="badge ${w.type==='salvage'?'badge-amber':'badge-red'}">${w.type}</span></td>
@@ -5962,6 +5974,7 @@ function renderDeptScan(dept){
           <button class="btn btn-sm btn-danger" style="font-size:10px;padding:3px 7px;margin-left:4px" onclick="deleteWastageEntry('${w.id}','${dept}')">🗑</button>
         </td>
       </tr>`).join('')||'<tr><td colspan="8" class="text-center text-muted">No wastage recorded for this dept</td></tr>'}
+      ${(()=>{ const c=(window._v60zWCount||{})[dept]||[0,0]; return c[0]>c[1]?`<tr><td colspan="8" class="text-center text-sm"><button class="btn btn-sm btn-secondary" style="font-size:11px" onclick="window._v60zWAll=window._v60zWAll||{};window._v60zWAll['${dept}']=true;renderDeptScan('${dept}')">Show all ${c[0]} entries (${c[1]} most recent shown — v60Z: the full list made every save re-draw thousands of rows)</button></td></tr>`:''; })()}
       </tbody>
       ${(()=>{const _wl=state.wastage.filter(w=>w.dept===dept);if(!_wl.length)return '';const _s=_wl.filter(w=>w.type==='salvage').reduce((a,w)=>a+(w.qty||0),0);const _r=_wl.filter(w=>w.type==='remelt').reduce((a,w)=>a+(w.qty||0),0);const _shiftCell=(sh)=>{const rows=_wl.filter(w=>String(w.shift||'').toUpperCase()===sh);const s=rows.filter(w=>w.type==='salvage').reduce((a,w)=>a+(w.qty||0),0);const r=rows.filter(w=>w.type==='remelt').reduce((a,w)=>a+(w.qty||0),0);const has=rows.length>0;return `<span style="display:inline-block;margin-right:12px;padding:2px 9px;border-radius:6px;border:1px solid var(--border);${has?'background:var(--surface)':'opacity:.6'}"><b>Shift ${sh}</b> · ${has?`S:${fmt(s)} R:${fmt(r)} <span class="text-muted">(${rows.length})</span>`:'<span style="color:var(--accent4)">no entry</span>'}</span>`;};const _un=_wl.filter(w=>!['A','B','C'].includes(String(w.shift||'').toUpperCase()));const _uHtml=_un.length?`<span style="display:inline-block;padding:2px 9px;color:var(--accent4)">⚠ ${_un.length} unassigned (pre-shift)</span>`:'';return `<tfoot><tr style="font-weight:700;border-top:2px solid var(--border);background:var(--surface2)"><td class="td-mono">TOTAL · ${_wl.length} ${_wl.length===1?'entry':'entries'}</td><td class="text-sm text-muted">—</td><td class="text-sm text-muted">S / R</td><td class="td-mono">${fmt(_s+_r)}L <span class="text-sm text-muted">(S:${fmt(_s)} R:${fmt(_r)})</span></td><td colspan="4"></td></tr><tr style="background:var(--surface2);border-top:1px dashed var(--border)"><td colspan="8" class="text-sm" style="padding:7px 8px">${_shiftCell('A')}${_shiftCell('B')}${_shiftCell('C')}${_uHtml}</td></tr></tfoot>`;})()}
     </table></div>`:''}

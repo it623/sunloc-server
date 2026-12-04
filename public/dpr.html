@@ -499,7 +499,7 @@ input[type=number] { -moz-appearance:textfield; appearance:textfield; }
   </div>
 </div>
 <div id="nav">
-  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60Y</small></div>
+  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60Z</small></div>
   <div class="ntabs">
     <div class="ntab on" onclick="go('entry')">✏ Data Entry</div>
     <div class="ntab" onclick="go('analytics')">📊 Analytics</div>
@@ -1414,8 +1414,20 @@ function setMachineSize(fl, mcId, newSz){
     if(!cfg[fl]) cfg[fl]={};
     cfg[fl][mcId] = newSz;
     localStorage.setItem('dpr_machine_sizes', JSON.stringify(cfg));
-    pushSettingsToServer();
+    _v60zPushMachineSize(fl, mcId, newSz);   // v60Z: merged onto the server copy, sizes only (pushSettingsToServer sent this device's whole settings)
   }catch{}
+}
+async function _v60zPushMachineSize(fl, mcId, newSz){
+  if(!serverUrl) return;
+  let srv = null;
+  try{ const r = await fetch(serverUrl+'/api/dpr/settings',{signal:AbortSignal.timeout(5000)}); const j = await r.json(); if(j && j.ok && j.settings && j.settings.dpr_machine_sizes) srv = j.settings.dpr_machine_sizes; }catch(_){}
+  const sizes = Object.assign({}, srv || {}); sizes[fl] = Object.assign({}, sizes[fl] || {}); sizes[fl][mcId] = newSz;
+  try{ localStorage.setItem('dpr_machine_sizes', JSON.stringify(sizes)); }catch(_){}
+  try{
+    const r = await fetch(serverUrl+'/api/dpr/settings',{ method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ settings:{ dpr_machine_sizes: sizes } }), signal:AbortSignal.timeout(5000) });
+    const j = await r.json().catch(()=>null);
+    if(j && j.ok) toast(mcId+' size '+newSz+' saved — all floors see it on their next load','var(--cyan)'); else throw new Error('save failed');
+  }catch(_){ toast('Could not save the size to the server — kept on this device only','var(--amber)'); }
 }
 
 function loadMachineSizes(){
@@ -6205,6 +6217,7 @@ async function loadSettingsFromServer(){
     if(s.dpr_machine_sizes && Object.keys(s.dpr_machine_sizes).length>0){
       localStorage.setItem('dpr_machine_sizes',JSON.stringify(s.dpr_machine_sizes));
     }
+    loadMachineSizes();   // v60Z (Rahul, 4 Dec): the saved sizes were stored but never applied to FLOORS — a size change reverted on every reload
     // Manpower names
     if(s.dpr_manpower && Object.keys(s.dpr_manpower).length>0){
       Object.entries(s.dpr_manpower).forEach(([k,v])=>{
@@ -6221,6 +6234,7 @@ function postAuthServerInit() {
       buildDprMonthPicker();
     });
   });
+  loadMachineSizes();   // v60Z: this device's saved sizes, before the server copy arrives
   checkServer().then(ok=>{
     if(ok){
       loadSettingsFromServer().then(async ()=>{
