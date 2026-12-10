@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v60Z';
+const APP_BUILD = 'v61A';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -5945,10 +5945,17 @@ app.post('/api/customers', async (req, res) => {
 // client change assumed these routes were un-gated; they were in fact _requireAdmin-gated.
 function _requireRole(req, res, roles) {
   const session = verifyToken(req.headers['x-session-token'] || req.body?.token || req.query?.token);
-  let role = (session?.role || '').toString().toLowerCase();
-  if (!role) role = (req.headers['x-sunloc-role'] || req.body?._role || '').toString().toLowerCase();
-  if (!roles.includes(role)) {
-    res.status(403).json({ ok: false, error: roles.map(r => r.replace(/_/g, ' ')).join(' or ') + ' role required' });
+  let role = (session?.role || '').toString().toLowerCase().trim();
+  const headerRole = (req.headers['x-sunloc-role'] || req.body?._role || '').toString().toLowerCase().trim();
+  if (!role) role = headerRole;
+  // v61A (Shrikant, 8 Dec — "only Admin can hide this line"): a planning user whose role is spelled "planning" or
+  // "planning manager" (space) rather than planning_manager was refused. Any planning-family role passes where
+  // planning_manager does; the refusal names the role the server actually saw, so the next one is diagnosable.
+  const norm = r => r.replace(/[\s-]+/g, '_');
+  const ok = roles.includes(norm(role)) || (roles.includes('planning_manager') && /^planning/.test(norm(role)));
+  if (!ok) {
+    console.warn(`[v61A role-gate] ${req.method} ${req.path}: refused — session role "${session?.role || ''}" (user ${session?.username || '?'}), header role "${headerRole}", needs ${roles.join('/')}`);
+    res.status(403).json({ ok: false, error: roles.map(r => r.replace(/_/g, ' ')).join(' or ') + ' role required (this login is "' + (role || 'no role') + '")' });
     return false;
   }
   return true;
@@ -10083,8 +10090,11 @@ app.post('/api/invoice/:id/dispatch-out', async (req, res) => {
     }
     // Insert dispatch record(s) — recId stays the FIRST record's id (preserves invoice→record linkage).
     try {
+      const _v61aSeen = {};   // v61A: ordinal of identical (batch, boxes, qty) lines within THIS invoice
       for (let _i = 0; _i < _dispAllocs.length; _i++) {
         const a = _dispAllocs[_i];
+        const _v61aKey = `${a.batch}|${parseInt(a.boxes, 10) || 0}|${Math.round((parseFloat(a.qty) || 0) * 100) / 100}`;
+        _v61aSeen[_v61aKey] = (_v61aSeen[_v61aKey] || 0) + 1;
         const rid = _i === 0 ? recId : ('disprec_' + crypto.randomBytes(6).toString('hex'));
         const rmk = (remarks || '') + _v54kOverrideNote + (a.flagged ? ' [v46H: batch line unresolved in invoice — needs re-allocation]' : '');
         // v51V: this allocation's own boxes. On a MULTI-batch invoice each record carries only the
@@ -10093,7 +10103,7 @@ app.post('/api/invoice/:id/dispatch-out', async (req, res) => {
         const _lblsForBatch = _v51vBoxIdentities(_v51vScanned, a.batch, _dispAllocs.length > 1);
         const _sLabels51v = JSON.stringify(_lblsForBatch);
         // v48D (Ishan): double-fire guard — skip this allocation if an identical record already exists.
-        if (await _isDuplicateDispatch(a.batch, inv.sap_doc_num || '', a.boxes, a.qty)) continue;
+        if (await _isDuplicateDispatch(a.batch, inv.sap_doc_num || '', a.boxes, a.qty, _v61aSeen[_v61aKey])) continue;   // v61A: count-aware
         _v51vBoxesWritten += _lblsForBatch.length;
         if (pgPool) {
           await pgPool.query(
@@ -16138,6 +16148,37 @@ app.post('/api/dpr/save', async (req, res) => {
         }
       } catch (e) { console.warn('[v59A rev-merge] skipped:', e.message); }
     }
+    // ═══ v61A (Rahul, 8 Dec — "C shift entry missing in some machines", history 1678.40 vs plant report 1695.20) ═══
+    // The shift-level merge above protects a shift the device had EMPTY, but a shift with any data on the device
+    // replaces the server's whole shift — a machine-shift the device never showed (or showed blank) was wiped from
+    // the day record while production_actuals kept it (the shift-guard only deletes slots the payload re-states).
+    // Now each machine-shift is judged on its own: an incoming slot with no quantity does not overwrite a server
+    // slot that has one unless the device lists that slot in `clearedSlots` (set when its user deleted the run or
+    // emptied the quantity of a slot it had loaded WITH data). Everything kept is named in the response and the log.
+    let _v61aKept = [];
+    try {
+      const curSlot = await _v59aCurrent(floor, date);
+      const exShifts = (curSlot && curSlot.data && curSlot.data.shifts) || null;
+      if (exShifts) {
+        const cleared = new Set(Array.isArray(req.body.clearedSlots) ? req.body.clearedSlots.map(String) : []);
+        const qtyOf = m => (m ? (m.runs || [{ qty: m.prod }]) : []).reduce((a, r) => a + (parseFloat(r && r.qty) || 0), 0);
+        for (const sh of ['A', 'B', 'C']) {
+          const exS = exShifts[sh]; if (!exS || !exS.machines) continue;
+          if (!data.shifts) data.shifts = {};
+          const inS = data.shifts[sh]; if (!inS || !inS.machines) continue;   // a wholly empty shift is handled by the shift-level merge below
+          for (const [mc, exM] of Object.entries(exS.machines)) {
+            const exQ = qtyOf(exM); if (!(exQ > 0)) continue;
+            if (qtyOf(inS.machines[mc]) > 0) continue;
+            if (cleared.has(mc + '|' + sh)) continue;
+            inS.machines[mc] = exM; _v61aKept.push(`${mc}/${sh} ${exQ}`);
+          }
+        }
+      }
+      if (_v61aKept.length) {
+        console.warn(`[v61A slot-keep] ${floor} ${date} device ${_device59a || '?'} (${req.body.userName || '?'}): kept ${_v61aKept.join(', ')} — incoming slot empty and not flagged cleared`);
+        try { logAudit(req.body.userName || 'dpr', String(req.body.userRole || req.headers['x-user-role'] || ''), 'dpr', 'DPR_SAVE_SLOT_KEPT', `${floor} ${date} — ${_v61aKept.join(', ')}`, req.ip); } catch (_) {}
+      }
+    } catch (e) { console.warn('[v61A slot-keep] skipped:', e.message); }
     // v58Y: measure what this save would remove BEFORE anything is written; refuse a wipe unless an admin confirms
     try {
       const _P1 = pgPool ? '$1' : '?', _P2 = pgPool ? '$2' : '?';
@@ -16616,13 +16657,14 @@ app.post('/api/dpr/save', async (req, res) => {
     try { refused = await _v56uReconcileRefused(floor, date, data, rejected); }
     catch (e) { console.warn('[v56U refused-reconcile] skipped:', e.message); }
     let _rev59a = null, _data59a = undefined;
-    try { const cur = await _v59aCurrent(floor, date); if (cur) { _rev59a = cur.rev; if (_merge59a || refused.length) _data59a = cur.data; } } catch (_) {}
+    try { const cur = await _v59aCurrent(floor, date); if (cur) { _rev59a = cur.rev; if (_merge59a || refused.length || _v61aKept.length) _data59a = cur.data; } } catch (_) {}
     res.json({
       ok: true,
       savedAt: new Date().toISOString(),
       rejectedCount: rejected.length,
       rejected: rejected,
       refused,
+      kept: _v61aKept,                                // v61A: machine-shifts kept from the server copy (device sent them empty, not cleared)
       rev: _rev59a,                                   // v59A: the revision this save produced
       merged: _merge59a ? _merge59a.applied.length : 0,
       data: _data59a,                                 // v59A: the record as the server now holds it (merged / corrected saves only)
@@ -16644,6 +16686,67 @@ app.get('/api/dpr/save-log', async (req, res) => {
     res.json({ ok: true, rows: (rows || []).map(r => { let purged = []; try { purged = JSON.parse(r.purged_json || '[]'); } catch (_) {} return Object.assign({}, r, { purged, purged_json: undefined }); }) });
   } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
 });
+// ═══ v61A: reconcile a floor-day's record against production_actuals ═══════════════════════════════════════
+// GET  /api/dpr/reconcile/:floor/:date          → runs present in production_actuals but missing / lower in the day
+//                                                   record, and the reverse (report only)
+// POST /api/dpr/reconcile/:floor/:date  {apply:true}  (admin) → writes the missing runs back into the day record
+//                                                   from production_actuals (order, batch, qty; names / DT untouched)
+async function _v61aReconcile(floor, date) {
+  const P1 = pgPool ? '$1' : '?', P2 = pgPool ? '$2' : '?';
+  const aSel = `SELECT order_id, batch_number, machine_id, shift, run_index, qty_lakhs FROM production_actuals WHERE floor = ${P1} AND date = ${P2} ORDER BY machine_id, shift, run_index`;
+  const rows = pgPool ? (await pgPool.query(aSel, [floor, date])).rows : db.prepare(aSel).all(floor, date);
+  const cur = await _v59aCurrent(floor, date);
+  const data = (cur && cur.data) || { shifts: {} };
+  const recQty = {};   // mc|sh → [qty per run]
+  for (const [sh, S] of Object.entries(data.shifts || {})) for (const [mc, M] of Object.entries((S && S.machines) || {})) {
+    recQty[mc + '|' + sh] = (M.runs || [{ qty: M.prod, orderId: M.orderId, batchNumber: M.batchNumber }]).map(r => ({ qty: parseFloat(r && r.qty) || 0, batch: r && r.batchNumber, orderId: r && r.orderId }));
+  }
+  const missing = [], extra = [];
+  const actByKey = {};
+  for (const r of rows) {
+    const k = r.machine_id + '|' + r.shift; (actByKey[k] = actByKey[k] || []).push(r);
+    const runs = recQty[k] || []; const have = runs[r.run_index];
+    if (!have || Math.abs(have.qty - (parseFloat(r.qty_lakhs) || 0)) > 0.005) missing.push({ machine: r.machine_id, shift: r.shift, run_index: r.run_index, batch: r.batch_number, order_id: r.order_id, qty: parseFloat(r.qty_lakhs) || 0, record_qty: have ? have.qty : null });
+  }
+  for (const [k, runs] of Object.entries(recQty)) {
+    const [mc, sh] = k.split('|'); const act = actByKey[k] || [];
+    runs.forEach((ru, i) => { if (ru.qty > 0 && !act.find(a => a.run_index === i)) extra.push({ machine: mc, shift: sh, run_index: i, batch: ru.batch, qty: ru.qty }); });
+  }
+  const sum = a => a.reduce((x, y) => x + (y.qty || 0), 0);
+  return { floor, date, rev: cur ? cur.rev : null, actualsTotal: sum(rows.map(r => ({ qty: parseFloat(r.qty_lakhs) || 0 }))), recordTotal: Object.values(recQty).reduce((x, runs) => x + sum(runs), 0), missingInRecord: missing, onlyInRecord: extra, data };
+}
+app.get('/api/dpr/reconcile/:floor/:date', async (req, res) => {
+  try { const R = await _v61aReconcile(req.params.floor, req.params.date); delete R.data; res.json({ ok: true, ...R }); }
+  catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+app.post('/api/dpr/reconcile/:floor/:date', async (req, res) => {
+  if (!_requireAdmin(req, res)) return;
+  try {
+    const { floor, date } = req.params;
+    const R = await _v61aReconcile(floor, date);
+    if (!req.body || req.body.apply !== true) { delete R.data; return res.json({ ok: true, dryRun: true, ...R }); }
+    const data = R.data; data.shifts = data.shifts || {};
+    let applied = 0;
+    for (const m of R.missingInRecord) {
+      const S = data.shifts[m.shift] = data.shifts[m.shift] || { machines: {} }; S.machines = S.machines || {};
+      const M = S.machines[m.machine] = S.machines[m.machine] || { runs: [] };
+      if (!Array.isArray(M.runs)) M.runs = [{ qty: M.prod || 0, orderId: M.orderId, batchNumber: M.batchNumber }];
+      while (M.runs.length <= m.run_index) M.runs.push({ qty: 0 });
+      M.runs[m.run_index] = Object.assign({}, M.runs[m.run_index] || {}, { qty: m.qty, orderId: m.order_id || (M.runs[m.run_index] || {}).orderId || null, batchNumber: m.batch || (M.runs[m.run_index] || {}).batchNumber || '' });
+      applied++;
+    }
+    if (applied) {
+      const json = JSON.stringify(data);
+      if (pgPool) await pgPool.query(`INSERT INTO dpr_records (floor, date, data_json, rev) VALUES ($1,$2,$3,1) ON CONFLICT(floor, date) DO UPDATE SET data_json = EXCLUDED.data_json, saved_at = NOW(), rev = COALESCE(dpr_records.rev, 0) + 1`, [floor, date, json]);
+      else db.prepare(`INSERT INTO dpr_records (floor, date, data_json, rev) VALUES (?, ?, ?, 1) ON CONFLICT(floor, date) DO UPDATE SET data_json = excluded.data_json, saved_at = datetime('now'), rev = COALESCE(dpr_records.rev, 0) + 1`).run(floor, date, json);
+      const session = verifyToken(req.headers['x-session-token'] || req.body.token);
+      try { logAudit(session?.username || 'admin', 'admin', 'dpr', 'DPR_RECONCILE_APPLIED', `${floor} ${date} — ${applied} run(s) restored from production_actuals: ${R.missingInRecord.map(m => m.machine + '/' + m.shift + '#' + m.run_index + ' ' + m.qty).join(', ')}`, req.ip); } catch (_) {}
+      console.log(`[v61A reconcile] ${floor} ${date}: ${applied} run(s) restored into the day record from production_actuals`);
+    }
+    res.json({ ok: true, applied, missingInRecord: R.missingInRecord, onlyInRecord: R.onlyInRecord });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
 app.post('/api/dpr/restore-day', async (req, res) => {
   try {
     const isAdmin = (req.body && req.body.userRole === 'admin') || (req.headers['x-user-role'] === 'admin');
@@ -22735,6 +22838,30 @@ app.get('/api/tracking/scan-summary', async (req, res) => {
     });
     const dispatched = {};
     dispatchRows.forEach(r => { if (r.batch_number) dispatched[r.batch_number] = parseFloat(r.total_qty||0); });
+    // ═══ v61A (Vipin, 4 Dec): a dispatched invoice's batch allocation is authoritative. Where the dispatch records
+    // of an (invoice, batch) pair add up to LESS than that invoice's attributed allocation for the batch (a line
+    // dropped by the old duplicate guard, a record never written), the shortfall is added — so Reports B/D/E carry
+    // what was invoiced. Records without an invoice number (manual / legacy dispatches) are untouched.
+    if (pgPool) {
+      try {
+        const safeQuery = async (sql, params) => (await pgPool.query(sql, params || [])).rows;   // v61A: local, same shape as the block-scoped one above
+        const pgCut = col => `(LEFT(${col},19))::timestamp < ($1::date + interval '1 day' + interval '30 minutes')`;   // v61A: same cut as above
+        const recByInv = await safeQuery(`SELECT batch_number, COALESCE(invoice_no,'') AS inv, SUM(qty) AS q FROM tracking_dispatch_records WHERE COALESCE(invoice_no,'') <> ''${asof?` AND ${pgCut('ts')}`:''} GROUP BY batch_number, COALESCE(invoice_no,'')`, asof?[asof]:[], 'disp-by-inv');
+        const allocByInv = await safeQuery(`SELECT a.batch_number, COALESCE(ir.sap_doc_num::text,'') AS inv, SUM(a.qty_lakhs) AS q, SUM(a.boxes) AS b
+                                             FROM invoice_batch_alloc a JOIN invoices_received ir ON ir.id = a.invoice_id
+                                             WHERE a.status = 'attributed' AND a.batch_number IS NOT NULL AND a.batch_number <> '' AND ir.dispatch_status = 'dispatched'
+                                               AND COALESCE(ir.sap_doc_num::text,'') <> ''${asof?` AND ${pgCut('ir.dispatched_at')}`:''}
+                                             GROUP BY a.batch_number, COALESCE(ir.sap_doc_num::text,'')`, asof?[asof]:[], 'alloc-by-inv');
+        const recMap = {}; (recByInv || []).forEach(r => { recMap[r.batch_number + '|' + r.inv] = parseFloat(r.q || 0); });
+        let topped = 0, toppedL = 0;
+        (allocByInv || []).forEach(a => {
+          const bn = a.batch_number; const calib = _dispatchQtyBoxes(bn, a.q, a.b); if (calib.skip) return;
+          const have = recMap[bn + '|' + a.inv] || 0, want = calib.qty;
+          if (want - have > 0.05) { dispatched[bn] = (dispatched[bn] || 0) + (want - have); topped++; toppedL += (want - have); }
+        });
+        if (topped) console.log(`[v61A dispatched] ${topped} (batch, invoice) pair(s) topped up by ${toppedL.toFixed(2)} L to the invoice allocation`);
+      } catch (e) { console.warn('[v61A dispatched] top-up skipped:', e && e.message); }
+    }
 
     // v41ZI Item 4: authoritative per-batch DPR gross (override → pure batch sum), so Tracking
     // Reports D & E show the DPR-entered gross for EVERY batch. The warm is fire-and-forget (NOT
@@ -26568,19 +26695,24 @@ app.post('/api/tracking/reconcile-wip-clear', async (req, res) => {
 // identical records for a batch, so a match means a double-fire (double-click / retry). Called before
 // the interactive dispatch inserts so the exact-dupe glitch cannot recur. Cross-invoice re-bills are
 // unaffected (different invoice_no). Never throws — a guard error must not block a real dispatch.
-async function _isDuplicateDispatch(batch_number, invoice_no, boxes, qty) {
+// v61A (Vipin, 4 Dec — 26ZD174 on Seva invoice 3204): an invoice CAN carry two identical lines for one batch
+// (two cartons of 1.75 L each, two label groups). The guard treated the second line as a double-save and dropped
+// it, so Report E showed 22.75 L against 24.50 L invoiced. `needed` = how many identical records this invoice
+// legitimately has up to and including the line being written; only a count already at that level is a duplicate.
+async function _isDuplicateDispatch(batch_number, invoice_no, boxes, qty, needed) {
   try {
     if (!batch_number) return false;
     const b = parseInt(boxes, 10) || 0;
     const q = Math.round((parseFloat(qty) || 0) * 100) / 100;
+    const n = Math.max(1, parseInt(needed, 10) || 1);
     if (pgPool) {
       const r = await pgPool.query(
-        `SELECT 1 FROM tracking_dispatch_records WHERE batch_number = $1 AND COALESCE(invoice_no,'') = COALESCE($2,'') AND boxes = $3 AND ROUND(qty::numeric,2) = $4 LIMIT 1`,
+        `SELECT COUNT(*)::int AS c FROM tracking_dispatch_records WHERE batch_number = $1 AND COALESCE(invoice_no,'') = COALESCE($2,'') AND boxes = $3 AND ROUND(qty::numeric,2) = $4`,
         [batch_number, invoice_no || '', b, q]);
-      return (r.rowCount || 0) > 0;
+      return ((r.rows[0] && r.rows[0].c) || 0) >= n;
     }
-    const r = db.prepare(`SELECT 1 FROM tracking_dispatch_records WHERE batch_number = ? AND COALESCE(invoice_no,'') = COALESCE(?,'') AND boxes = ? AND ROUND(qty,2) = ? LIMIT 1`).get(batch_number, invoice_no || '', b, q);
-    return !!r;
+    const r = db.prepare(`SELECT COUNT(*) AS c FROM tracking_dispatch_records WHERE batch_number = ? AND COALESCE(invoice_no,'') = COALESCE(?,'') AND boxes = ? AND ROUND(qty,2) = ?`).get(batch_number, invoice_no || '', b, q);
+    return ((r && r.c) || 0) >= n;
   } catch (_e) { return false; }
 }
 

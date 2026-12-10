@@ -499,7 +499,7 @@ input[type=number] { -moz-appearance:textfield; appearance:textfield; }
   </div>
 </div>
 <div id="nav">
-  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v60Z</small></div>
+  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v61A</small></div>
   <div class="ntabs">
     <div class="ntab on" onclick="go('entry')">✏ Data Entry</div>
     <div class="ntab" onclick="go('analytics')">📊 Analytics</div>
@@ -1180,6 +1180,18 @@ function _dprDirtySlots(fl,d,data){
   }
   const bd={...B}, dd={...D}; delete bd.shifts; delete dd.shifts;
   if(_dprSlotSig(bd)!==_dprSlotSig(dd)) out.push('_day');
+  return out;
+}
+// v61A: machine-shifts this device loaded WITH a quantity and now sends EMPTY — a deliberate clearing by its user.
+// The server lets only these empty an occupied slot; any other empty slot keeps the server's data.
+function _v61aClearedSlots(fl,d,data){
+  const base=_dprLoadBase(fl,d); if(!base||!base.data) return [];
+  const q=m=>(m?(m.runs||[{qty:m.prod}]):[]).reduce((a,r)=>a+(parseFloat(r&&r.qty)||0),0);
+  const out=[]; const B=base.data||{}, D=data||{};
+  for(const sh of ['A','B','C']){
+    const bm=((B.shifts||{})[sh]||{}).machines||{}, dm=((D.shifts||{})[sh]||{}).machines||{};
+    for(const mc of Object.keys(bm)){ if(q(bm[mc])>0 && !(q(dm[mc])>0)) out.push(mc+'|'+sh); }
+  }
   return out;
 }
 // lay this device's changed slots over a fresher server copy (the mirror of the server's merge)
@@ -1971,6 +1983,7 @@ async function _dprPushRawInner(fl,d,data){
         // applies only those slots when it has moved on; with none, it writes nothing and sends the day back.
         baseRev: (()=>{ const b=_dprLoadBase(fl,d); return (b && data && data._rev!==undefined) ? Number(data._rev) : (b ? Number(b.rev) : null); })(),
         dirtySlots: _dprDirtySlots(fl,d,data) || undefined,
+        clearedSlots: _v61aClearedSlots(fl,d,data),   // v61A: the only empty slots allowed to overwrite server data
         deviceId: _dprDeviceId(),
         // v50K: declare the machines THIS floor view is authoritative for. The server replaces only
         // these, so a machine this client never loaded keeps its rows — and a machine that IS on
@@ -2006,9 +2019,10 @@ async function _dprPushRawInner(fl,d,data){
           if(fl===curFloor && d===getDate()){ try{ renderShifts(); renderRemarks(); renderResort(); renderDayKpis(); }catch(_){} }
           return true;
         }
-        if(j.data && (j.merged>0 || (j.refused&&j.refused.length))){
+        if(j.data && (j.merged>0 || (j.refused&&j.refused.length) || (j.kept&&j.kept.length))){
           _dprAcceptServer(fl,d,j.data,j.rev,j.savedAt,{force:true});
           if(j.merged>0) toast('✓ Saved — your '+j.merged+' change(s) were merged with entries made on other devices.','var(--green)',5000);
+          if(j.kept&&j.kept.length) toast('✓ Saved — the server kept '+j.kept.length+' machine-shift(s) this device had empty: '+j.kept.slice(0,6).join(', ')+(j.kept.length>6?' …':'')+'. To delete an entry, use its run\'s ✕ on the sheet.','var(--amber)',8000);   // v61A
           if(fl===curFloor && d===getDate()){ try{ renderShifts(); renderRemarks(); renderResort(); renderDayKpis(); }catch(_){} }
         } else if(j.rev!==undefined && j.rev!==null){
           const raw=_dprLsGet(skey(fl,d));
