@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v61B';
+const APP_BUILD = 'v61C';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -23826,11 +23826,30 @@ app.post('/api/tracking/scan', async (req, res) => {
     // HARD BLOCK: Unprinted batches can never be scanned at Printing or PI
     // Check planning state to get isPrinted for this batch
     let isPrintedBatch = true;  // default assumption (printed flow)
+    // ═══ v61C (Ishan, 14 Dec — Packing refused an UNPRINTED batch with "must complete PI") ═══════════
+    // 26ZE183 showed UP everywhere in the Tracking app, yet Packing IN was gated on PI. Both sides read
+    // the same planning blob — but the app lists orders with `!o.deleted` and the gate below took the
+    // FIRST order whose batchNumber matched, deleted or not. A deleted / superseded copy of the batch
+    // that still carried isPrinted:true (a cloned printed order, an earlier version) therefore decided
+    // the flow. The gate now resolves the batch the way the floor sees it: live (non-deleted) copies
+    // only, the most recently updated one winning, with deleted copies used solely as a last resort
+    // and logged when they disagree with the live one. Same resolver for both gate branches.
+    const _v61cResolve = (orders) => {
+      const bn = String(batchNumber||'').trim().toUpperCase();
+      const hits = (orders||[]).filter(o => o && (String(o.batchNumber||'').trim().toUpperCase() === bn || o.id === batchNumber));
+      if (!hits.length) return null;
+      const ts = o => { const t = Date.parse(o.updatedAt || o.updated_at || o.lastModified || o.createdAt || '') ; return isNaN(t) ? 0 : t; };
+      const live = hits.filter(o => !o.deleted);
+      const pick = (live.length ? live : hits).slice().sort((a,b) => ts(b) - ts(a))[0];
+      if (hits.length > 1) {
+        const others = hits.filter(o => o !== pick && (!!o.isPrinted) !== (!!pick.isPrinted));
+        if (others.length) console.warn(`[v61C flow] ${bn}: ${hits.length} planning copies, using ${pick.deleted?'DELETED':'live'} id=${pick.id} isPrinted=${!!pick.isPrinted}; ignored ${others.map(o=>`${o.deleted?'deleted':'live'} id=${o.id} isPrinted=${!!o.isPrinted}`).join(', ')}`);
+      }
+      return pick;
+    };
     if (scan.dept === 'printing' || scan.dept === 'pi') {
       const planState = await getPlanningStateAsync();
-      const order = (planState.orders||[]).find(o =>
-        o.batchNumber === batchNumber || o.id === batchNumber
-      );
+      const order = _v61cResolve(planState.orders);
       if (order && order.isPrinted === false) {
         return res.json({ok:false, blocked:true,
           error:`Batch ${batchNumber} is UNPRINTED — scanning at ${scan.dept} is not allowed. Unprinted batches go AIM → Packing directly.`
@@ -23849,10 +23868,8 @@ app.post('/api/tracking/scan', async (req, res) => {
       const _bnNorm = String(batchNumber||'').trim().toUpperCase();
       try {
         const planState = await getPlanningStateAsync();
-        const order = (planState.orders||[]).find(o =>
-          String(o.batchNumber||'').trim().toUpperCase() === _bnNorm || o.id === batchNumber
-        );
-        if (order && order.isPrinted !== undefined && order.isPrinted !== null) {
+        const order = _v61cResolve(planState.orders);   // v61C: live copy first, newest wins
+        if (order && !order.deleted && order.isPrinted !== undefined && order.isPrinted !== null) {
           isPrintedBatch = !!order.isPrinted; flowKnown = true;
         }
       } catch (e) { /* fall through to DB */ }
