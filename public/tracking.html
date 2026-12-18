@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sunloc Tracking Suite v1.0 · build v61C</title>
+<title>Sunloc Tracking Suite v1.0 · build v61D</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <!-- v50W: xlsx-js-style is a drop-in superset of SheetJS 0.18 (identical API + cell .s styling).
      Loaded AFTER the cdnjs build so it takes over window.XLSX; if this CDN is unreachable the
@@ -604,7 +604,7 @@ input[type=number]{font-family:var(--mono)}
   <div class="login-card">
     <div class="login-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v61C</p>
+      <p>Tracking Suite v1.0 · build v61D</p>
     </div>
     <div class="form-group">
       <label>Select Department / Role</label>
@@ -641,7 +641,7 @@ input[type=number]{font-family:var(--mono)}
 <div id="sidebar">
     <div class="sb-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v61C</p>
+      <p>Tracking Suite v1.0 · build v61D</p>
     </div>
     <div class="sb-user">
       <div class="sb-avatar" id="sb-avatar">A</div>
@@ -7178,11 +7178,27 @@ function confirmShortClose(batchNo, shortfall){
 // v44 #6: ADMIN RE-CUSTOMER RELABEL — re-assign a packed batch to a different customer. In-place
 // relabel (box identity + scans + production history preserved); forces a reprint with the new
 // customer. Blocked server-side if a SAP invoice document already exists for the batch.
-function openRecustomer(preBatch){
+let _v61dRcBoxes = {};   // v61D: server box counts per batch (used when the local label cache is empty)
+async function openRecustomer(preBatch){
   if(currentDept!=='admin' && currentDept!=='planning'){ alert('Admin / Planning Manager only.'); return; }   // v52N (Ishan, 22 Aug): PM re-customers export excess
   // Candidate batches: anything that has been labelled (non-voided, non-orange) — show current customer.
-  const seen=new Map();
-  state.labels.forEach(l=>{ if(!l.voided&&!l.isOrange&&!seen.has(l.batchNumber)) seen.set(l.batchNumber, l.customer||''); });
+  // v61D (Shrikant, 17 Dec): the list used to come ONLY from state.labels; on a PC whose label cache was empty
+  // the picker said "No labelled batches available". The server now supplies the list (small grouped query);
+  // the local cache is only the fallback when the server call fails.
+  const seen=new Map(); _v61dRcBoxes={};
+  try{
+    const r=await fetch(serverUrl+'/api/tracking/recustomer-candidates',{headers:{'x-session-token':currentUser?.token||''},signal:AbortSignal.timeout(8000)});
+    const j=r.ok?await r.json():null;
+    if(j&&j.ok&&Array.isArray(j.candidates)){
+      j.candidates.forEach(c=>{ seen.set(c.batchNumber, c.customer||''); _v61dRcBoxes[c.batchNumber]=c.boxes||0; });
+    }
+  }catch(e){ console.warn('[v61D recustomer] server candidate list failed — falling back to local labels:', e?.message||e); }
+  if(!seen.size) state.labels.forEach(l=>{ if(!l.voided&&!l.isOrange&&!seen.has(l.batchNumber)) seen.set(l.batchNumber, l.customer||''); });
+  if(seen.size && state.labels.length===0){
+    console.warn('[v61D recustomer] local label cache is EMPTY on this device — re-pulling');
+    toast('Label cache on this PC is empty — using the server list and re-syncing labels', '#C55A11', 4500);
+    try{ pullFromServer(true); }catch(_){}
+  }
   const cands=[...seen.keys()].sort();
   if(!cands.length){ alert('No labelled batches available to re-customer.'); return; }
   const opts=cands.map(bn=>`<option value="${bn}" ${bn===preBatch?'selected':''}>${bn}${seen.get(bn)?' — '+seen.get(bn):''}</option>`).join('');
@@ -7231,7 +7247,7 @@ function openRecustomer(preBatch){
   ]);
   _rcInfo();
 }
-function _rcBoxCount(bn){ return state.labels.filter(l=>l.batchNumber===bn&&!l.voided&&!l.isOrange&&!_isSpecimenLabel(l)).length; }
+function _rcBoxCount(bn){ const n=state.labels.filter(l=>l.batchNumber===bn&&!l.voided&&!l.isOrange&&!_isSpecimenLabel(l)).length; return n||_v61dRcBoxes[bn]||0; }   // v61D: server count when the local cache is empty
 function _rcInfo(){
   const bn=document.getElementById('rc-batch')?.value; if(!bn) return;
   const b=getBatch(bn); const n=_rcBoxCount(bn);

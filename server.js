@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v61C';
+const APP_BUILD = 'v61D';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -25786,6 +25786,29 @@ app.get('/api/tracking/rebatch-log', async (req, res) => {
   } catch (e) { res.status(500).json({ ok:false, error: e.message }); }
 });
 
+// ═══ v61D (Shrikant, 17 Dec — "No labelled batches available to re-customer") ═══════════════════════════
+// The Re-Customer picker built its batch list from the client's local copy of ALL labels (~10k rows). On the
+// PM's PC that cache was empty (labels-all not yet landed / cleared), so the picker had nothing to offer even
+// though every batch is labelled on the server. The list now comes from the server — one small grouped query —
+// so the picker never depends on the heavy client cache. Same candidate rule as before: non-voided, non-orange
+// labels; box count excludes the specimen (box 0) label, matching _rcBoxCount on the client.
+app.get('/api/tracking/recustomer-candidates', async (req, res) => {
+  try {
+    const session = verifyToken(req.headers['x-session-token'] || req.query?.token);
+    if (!session || !['admin','tracking_planning','planning_manager'].includes(String(session.role||'').trim().toLowerCase()))
+      return res.status(403).json({ ok:false, error:'Admin or Planning Manager required' });
+    const sql = `SELECT batch_number,
+                        MAX(customer) AS customer,
+                        SUM(CASE WHEN COALESCE(label_number,0) <> 0 THEN 1 ELSE 0 END) AS boxes,
+                        COUNT(*) AS labels
+                   FROM tracking_labels
+                  WHERE COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND COALESCE(batch_number,'')<>''
+                  GROUP BY batch_number
+                  ORDER BY batch_number`;
+    const rows = pgPool ? (await pgPool.query(sql)).rows : db.prepare(sql).all();
+    res.json({ ok:true, candidates: rows.map(r => ({ batchNumber: r.batch_number, customer: r.customer || '', boxes: Number(r.boxes)||0, labels: Number(r.labels)||0 })) });
+  } catch(err) { res.status(500).json({ ok:false, error:err.message }); }
+});
 app.get('/api/tracking/recustomer-log', async (req, res) => {
   try {
     const session = verifyToken(req.headers['x-session-token'] || req.query?.token);
