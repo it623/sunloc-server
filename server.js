@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v61F';
+const APP_BUILD = 'v61G';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -25921,7 +25921,7 @@ app.get('/api/tracking/recustomer-candidates', async (req, res) => {
       return res.status(403).json({ ok:false, error:'Admin or Planning Manager required' });
     const sql = `SELECT batch_number,
                         MAX(customer) AS customer,
-                        SUM(CASE WHEN COALESCE(label_number,0) <> 0 THEN 1 ELSE 0 END) AS boxes,
+                        SUM(CASE WHEN COALESCE(NULLIF(TRIM(CAST(label_number AS TEXT)),''),'0') <> '0' THEN 1 ELSE 0 END) AS boxes,   /* v61G: label_number is TEXT on live PG */
                         COUNT(*) AS labels
                    FROM tracking_labels
                   WHERE COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND COALESCE(batch_number,'')<>''
@@ -25942,8 +25942,11 @@ async function _v61fSplitQtyReport() {
   for (const k of kids) {
     const bn = String(k.batchNumber || '').trim(); if (!bn) continue;
     let rows;
-    if (pgPool) rows = (await pgPool.query(`SELECT qty FROM tracking_labels WHERE batch_number=$1 AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND COALESCE(label_number,0)<>0`, [bn])).rows;
-    else rows = db.prepare(`SELECT qty FROM tracking_labels WHERE batch_number=? AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND COALESCE(label_number,0)<>0`).all(bn);
+    // v61G: label_number is TEXT on the live Postgres (v46C schema drift) — the integer COALESCE threw and the
+    // repair returned 500 on first run. Text-safe specimen (box 0) exclusion on both engines.
+    const _box61g = `COALESCE(NULLIF(TRIM(CAST(label_number AS TEXT)),''),'0') <> '0'`;
+    if (pgPool) rows = (await pgPool.query(`SELECT qty FROM tracking_labels WHERE batch_number=$1 AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND ${_box61g}`, [bn])).rows;
+    else rows = db.prepare(`SELECT qty FROM tracking_labels WHERE batch_number=? AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND ${_box61g}`).all(bn);
     if (!rows.length) continue;
     const labelL = +rows.reduce((t, r) => t + (parseFloat(r.qty) || 0), 0).toFixed(4);
     const curL = parseFloat(k.qty) || 0;
@@ -25961,7 +25964,7 @@ app.get('/api/tracking/recustomer/split-qty-repair', async (req, res) => {
     if (!session || String(session.role||'').toLowerCase() !== 'admin') return res.status(403).json({ ok:false, error:'Admin required' });
     const r = await _v61fSplitQtyReport();
     res.json({ ok:true, build: APP_BUILD, total: r.items.length, needsFix: r.items.filter(i => i.needsFix).length, items: r.items });
-  } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
+  } catch (e) { console.error('[v61F split-qty-repair GET]', e.message); res.status(500).json({ ok:false, error:e.message }); }
 });
 app.post('/api/tracking/recustomer/split-qty-repair', async (req, res) => {
   try {
