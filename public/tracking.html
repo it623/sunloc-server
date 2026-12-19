@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sunloc Tracking Suite v1.0 · build v61D</title>
+<title>Sunloc Tracking Suite v1.0 · build v61F</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <!-- v50W: xlsx-js-style is a drop-in superset of SheetJS 0.18 (identical API + cell .s styling).
      Loaded AFTER the cdnjs build so it takes over window.XLSX; if this CDN is unreachable the
@@ -604,7 +604,7 @@ input[type=number]{font-family:var(--mono)}
   <div class="login-card">
     <div class="login-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v61D</p>
+      <p>Tracking Suite v1.0 · build v61F</p>
     </div>
     <div class="form-group">
       <label>Select Department / Role</label>
@@ -641,7 +641,7 @@ input[type=number]{font-family:var(--mono)}
 <div id="sidebar">
     <div class="sb-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v61D</p>
+      <p>Tracking Suite v1.0 · build v61F</p>
     </div>
     <div class="sb-user">
       <div class="sb-avatar" id="sb-avatar">A</div>
@@ -10131,6 +10131,15 @@ function _v39_onBoxScanned(raw) {
     //   2. Fall back to the label-embedded size field if present
     const _scanBatchPc49zj = ((getBatch(parsed.batchNumber || '') || {}).pcCode || '').trim();
     const scanPcCode = (inv.pc_code || '').trim();
+    // v61E (26W133 / invoice 3322): when the BOX's own product (its batch PC) is known and is on NONE of the
+    // invoice lines, the box must not be counted — the old fall-through to the invoice's own pc_code let a
+    // Red 2116 box scan out against a Pink 2046 invoice. Refused here with both PCs named; the server
+    // enforces the same rule at Dispatch Out.
+    if (_scanBatchPc49zj && sp.expectedByLine.size && !sp.expectedByLine.has(_scanBatchPc49zj)) {
+      sp.mismatchCount++;
+      _v39_setMismatchMsg(`🚫 WRONG PRODUCT — box ${parsed.batchNumber || ''} is PC ${_scanBatchPc49zj} (${(getBatch(parsed.batchNumber||'')||{}).colour||'?'}), but invoice ${inv.sap_doc_num || ''} is for item ${[...sp.expectedByLine.keys()].join(' / ')}. Box NOT counted — the invoice does not match the goods. Get SAP to raise it on the correct SO line.`);
+      return;
+    }
     if (_scanBatchPc49zj && sp.expectedByLine.has(_scanBatchPc49zj)) {
       lineMatch = _scanBatchPc49zj;
     } else if (scanPcCode && sp.expectedByLine.has(scanPcCode)) {
@@ -10352,7 +10361,7 @@ async function _v39_restoreScansFromServer(invoiceId) {
   } catch (e) { console.warn('[scan-session restore]', e.message); }
 }
 
-async function _v39_dispatchOut(_allowUnpacked54k) {   // v54K: true only on an admin-confirmed override retry
+async function _v39_dispatchOut(_allowUnpacked54k, _allowPcMismatch61e) {   // v54K: true only on an admin-confirmed override retry · v61E: PC-mismatch override
   const inv = _v39_currentScanOutInvoice;
   if (!inv) return;
   const scanned = _v39_scanProgress.scanned.length;
@@ -10389,6 +10398,7 @@ async function _v39_dispatchOut(_allowUnpacked54k) {   // v54K: true only on an 
         scannedLabelIds: _v39_scanProgress.scanned.map(s => s.labelId).filter(Boolean),
         remarks,
         allowUnpacked: _allowUnpacked54k === true,   // v54K: admin override for the packing-IN gate
+        allowPcMismatch: _allowPcMismatch61e === true,   // v61E: admin override for the product/PC gate
       }),
     });
     const j = await r.json();
@@ -10407,10 +10417,19 @@ async function _v39_dispatchOut(_allowUnpacked54k) {   // v54K: true only on an 
       _v39_closeScanOut();
       _v39_loadAndRenderInvoiceQueue();
     } else {
+      // v61E: product mismatch — the invoice is for a different item than the scanned boxes. Admin only.
+      if (j.pc_mismatch) {
+        if (currentUser?.role === 'admin' && confirm(`🚫 ${j.error}\n\nADMIN OVERRIDE: dispatch anyway? The customer will receive goods that do not match the invoice. The override is written into the dispatch record and audited.`)) {
+          return _v39_dispatchOut(_allowUnpacked54k, true);
+        }
+        alert(`🚫 ${j.error}`);
+        if (dispatchBtn) { dispatchBtn.disabled = false; dispatchBtn.textContent = '🚚 Dispatch Out'; }
+        return;
+      }
       // v54K: unpacked-boxes rejection — name the boxes; admin may confirm an override retry.
       if (j.unpackedBoxes && j.unpackedBoxes.length) {
         if (currentUser?.role === 'admin' && confirm(`🚫 ${j.error}\n\nADMIN OVERRIDE: dispatch these boxes WITHOUT a Packing IN scan?\nThe override is written into the dispatch record's remarks and logged.`)) {
-          return _v39_dispatchOut(true);   // retry with allowUnpacked
+          return _v39_dispatchOut(true, _allowPcMismatch61e);   // retry with allowUnpacked
         }
         alert(`🚫 ${j.error}`);
         return;
@@ -11564,7 +11583,7 @@ function _v39_renderInvoiceTable() {
         <td style="padding:6px 8px;font-size:11px">${invDate}</td>
         <td style="padding:6px 8px;font-size:12px">${(inv.customer||'—').substring(0,32)}</td>
         <td style="padding:6px 8px;font-family:var(--mono);font-size:11px">${inv.pm && inv.pm.is_partial ? `${(inv.pm.month_batches||[]).join(', ')} <span style="color:var(--text3);font-size:9px" title="Batches from other production months on this invoice: ${(inv.pm.other_batches||[]).join(', ')}">+${(inv.pm.other_batches||[]).length} other-month</span>` : (inv.batch_number || '—')}${inv.pm && inv.pm.unsliced ? ' <span style="color:#f59e0b;font-size:9px" title="Multi-batch invoice without per-batch allocation — full quantity shown (cannot be split)">unsliced</span>' : ''}</td>
-        <td style="padding:6px 8px;font-family:var(--mono);font-size:11px">${inv.pc_code || '—'} ${linesHint}</td>
+        <td style="padding:6px 8px;font-family:var(--mono);font-size:11px">${inv.pc_code || '—'} ${linesHint}${_v61ePcBadge(inv)}</td>
         <td style="padding:6px 8px;font-size:11px">${inv.size || '—'}</td>
         <td style="padding:6px 8px;font-size:11px">${(inv.colour||'—').substring(0,18)}</td>
         <td style="padding:6px 8px;text-align:right;font-family:var(--mono);font-size:11px">${inv.pm ? inv.pm.boxes : _fig.boxes}${inv.pm && inv.pm.is_partial ? `<br><span style="color:var(--text3);font-size:9px">of ${inv.total_boxes||0}</span>` : (_basisNet && _rq58>0 ? `<br><span style="color:#047857;font-size:9px">of ${inv.total_boxes||0} gross</span>` : '')}</td>
@@ -11626,6 +11645,20 @@ function _v39_renderInvoiceTable() {
     <div style="margin-top:8px;font-size:11px;color:var(--text3);text-align:right">Click any row for full invoice details.</div>`;
 }
 
+// v61E: red flag when an invoice's item (PC) is not the product of the batch it is attributed to —
+// e.g. invoice 3322 (PC 2046 Pink) on 26W133 (PC 2116 Red). Single-batch invoices only; multi-batch
+// invoices carry one line per batch and are judged per line at scan time.
+function _v61ePcBadge(inv){
+  try{
+    const bns=String(inv.batch_number||'').split(',').map(x=>x.trim()).filter(Boolean);
+    if(bns.length!==1) return '';
+    const b=getBatch(bns[0]); const bpc=String(b?.pcCode||'').trim(); if(!bpc) return '';
+    let pcs=[]; try{ const p=typeof inv.payload_json==='string'?JSON.parse(inv.payload_json):(inv.payload_json||{}); pcs=(p.DocumentLines||[]).map(l=>String(l.ItemCode||'').trim()).filter(Boolean);}catch(_){}
+    if(!pcs.length && inv.pc_code) pcs=[String(inv.pc_code).trim()];
+    if(!pcs.length || pcs.includes(bpc)) return '';
+    return ` <span class="badge" style="background:#fee2e2;color:#b91c1c;font-weight:800;font-size:9px" title="Invoice item ${pcs.join('/')} ≠ batch ${bns[0]} product PC ${bpc}${b?.colour?' ('+b.colour+')':''} — the invoice does not match the goods">PC≠BATCH ${bpc}</span>`;
+  }catch(_){ return ''; }
+}
 function _v39_showInvoiceDetail(invoiceId) {
   const inv = _v39_invoiceList.find(i => i.id === invoiceId);
   if (!inv) return;

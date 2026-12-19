@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v61D';
+const APP_BUILD = 'v61F';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -9039,6 +9039,30 @@ app.post('/api/invoice/request', async (req, res) => {
     if (!body.sapDocEntry) {
       return res.status(400).json({ ok: false, error: body.sapDocNum ? `Sales Order ${body.sapDocNum} is not in Sunloc's SAP cache yet — raise it in SAP, wait for the 5-minute indent pull (or Re-pull indents), then try again` : 'sapDocEntry required — cannot trigger SAP invoice without source SO reference' });
     }
+    // v61E SO↔PC GATE: the Sales Order the request points SAP at must carry a line for this batch's PC code.
+    // 26W133 (Red, PC 2116) was requested against SO 711; SAP invoiced the SO's Pink line (2046) and the
+    // customer received Red goods with a Pink invoice. Refused here with the SO's actual items named, so the
+    // PM fixes the order's SO link (or SAP adds the line) before anything is raised. Admin override allowed
+    // (body.adminOverride) and audited. Skipped when the SO is not cached or carries no item codes.
+    if (!body.adminOverride) {
+      try {
+        const _soRow61e = pgPool
+          ? (await pgPool.query(`SELECT sap_doc_num, payload_json FROM sap_indent_cache WHERE sap_doc_entry=$1`, [parseInt(body.sapDocEntry, 10)])).rows[0]
+          : db.prepare(`SELECT sap_doc_num, payload_json FROM sap_indent_cache WHERE sap_doc_entry=?`).get(parseInt(body.sapDocEntry, 10));
+        const _reqPc61e = String(body.pcCode || '').trim();
+        if (_soRow61e && _reqPc61e) {
+          let _soLines61e = []; try { _soLines61e = (JSON.parse(_soRow61e.payload_json || '{}').DocumentLines || []); } catch (_) {}
+          const _soPcs61e = [...new Set(_soLines61e.map(L => String(L.ItemCode || '').trim()).filter(Boolean))];
+          if (_soPcs61e.length && !_soPcs61e.includes(_reqPc61e)) {
+            console.warn(`[v61E so-pc-gate] ${body.batchNumber} PC ${_reqPc61e} vs SO ${_soRow61e.sap_doc_num} items [${_soPcs61e.join(',')}] — request REFUSED`);
+            return res.status(409).json({ ok: false, error: 'so_pc_mismatch', soDocNum: _soRow61e.sap_doc_num, soPcs: _soPcs61e, batchPc: _reqPc61e,
+              message: `Sales Order ${_soRow61e.sap_doc_num} has no line for ${body.batchNumber}'s product (PC ${_reqPc61e}${body.colour ? ', ' + body.colour : ''}). The SO's item(s): ${_soPcs61e.join(', ')}. SAP would invoice the wrong colour. Link the order to the correct Sales Order (Edit Order → Sales Order Number) or have SAP add the line, then raise the request again.` });
+          }
+        }
+      } catch (e) { console.warn('[v61E so-pc-gate]', e.message); }
+    } else if (body.adminOverride) {
+      try { logAudit(body.createdBy || 'admin', 'planning', 'invoice', 'INVOICE_REQUEST_ADMIN_OVERRIDE', `${body.batchNumber} PC ${body.pcCode || '?'} SO DocEntry ${body.sapDocEntry}`); } catch (_) {}
+    }
     // v50Y (confirmed by Ishan — confirm option): DUPLICATE-REQUEST GUARD. The 6-Aug morning showed
     // DM double-submissions (26ZE120 twice in the same second, 26ZG162 twice) and a wrong-SO retry
     // on 26T090 — each duplicate is a second in-flight ask the poller can mis-reconcile. A new
@@ -9160,7 +9184,16 @@ app.post('/api/invoice/request', async (req, res) => {
             const payload = JSON.parse(cand.payload_json || '{}');
             const lines = payload.DocumentLines || [];
             const matches = lines.some(L => L.BaseType === 17 && parseInt(L.BaseEntry, 10) === soDocEntry);
-            if (matches) { preLinkedInvoiceRow = cand; break; }
+            if (!matches) continue;
+            // v61E PC GATE on the pre-link: the invoice must carry a line for THIS batch's PC. 26W133 (PC 2116) was
+            // pre-linked to invoice 3322 whose only line was 2046 because this matched on the SO alone.
+            const _reqPc61e = String(body.pcCode || '').trim();
+            const _candPcs61e = lines.map(L => String(L.ItemCode || '').trim()).filter(Boolean);
+            if (_reqPc61e && _candPcs61e.length && !_candPcs61e.includes(_reqPc61e)) {
+              console.log(`[v61E pre-link PC-gate] SO ${soDocEntry}: invoice ${cand.sap_doc_num} lines [${_candPcs61e.join(',')}] do not carry ${body.batchNumber}'s PC ${_reqPc61e} — NOT pre-linked`);
+              continue;
+            }
+            preLinkedInvoiceRow = cand; break;
           } catch {} // skip un-parseable rows
         }
       }
@@ -9967,6 +10000,47 @@ function _v54kAllowUnpacked(req) {
   return role === 'admin' ? (session?.username || 'admin') : null;
 }
 
+// ═══ v61E (Ishan, 19 Dec — 26W133 lot 1 invoiced as Pink 2046 while the boxes were Red 2116) ═══════════════
+// Invoice 3322 was raised in SAP on SO 711's PINK line (item 2046); the request-time pre-link joined it to
+// 26W133 by Sales Order alone, and dispatch then scanned 6 RED (2116) boxes out against it — the scan check
+// fell back to the invoice's own PC when the box's PC matched no line. Customer received Red with a Pink
+// invoice + COA mismatch. Rule from here: a box may only leave against an invoice whose lines carry the box's
+// own PC code. Same gate at the request (SO must carry the batch's PC), at the pre-link, at both dispatch
+// routes (admin override body.allowPcMismatch, audited), and the Tracking client refuses the scan up front.
+function _v61eAllowPcMismatch(req) {
+  if (!(req.body && req.body.allowPcMismatch === true)) return null;
+  const session = verifyToken(req.headers['x-session-token'] || req.body?.token);
+  let role = (session?.role || '').toString().toLowerCase();
+  if (!role) role = (req.headers['x-sunloc-role'] || '').toString().toLowerCase();
+  return role === 'admin' ? (session?.username || 'admin') : null;
+}
+function _v61eInvoicePcs(inv) {
+  const set = new Set();
+  try {
+    const p = typeof inv.payload_json === 'string' ? JSON.parse(inv.payload_json) : (inv.payload_json || {});
+    for (const l of (p.DocumentLines || [])) { const c = String(l.ItemCode || '').trim(); if (c) set.add(c); }
+  } catch (_) {}
+  if (!set.size && inv.pc_code) set.add(String(inv.pc_code).trim());
+  return set;
+}
+// Returns { invoicePcs:[...], offenders:[{box,batch,pc}] } or null when nothing can be judged / all match.
+async function _v61ePcMismatch(inv, scanned) {
+  const pcs = _v61eInvoicePcs(inv);
+  if (!pcs.size) return null;
+  const ids = [...new Set((Array.isArray(scanned) ? scanned : [])
+    .map(x => x && (x.labelId || x.label_id)).filter(id => id && !String(id).startsWith('recon-')))];
+  if (!ids.length) return null;
+  let lbls;
+  if (pgPool) lbls = (await pgPool.query(`SELECT id, batch_number, label_number, pc_code FROM tracking_labels WHERE id = ANY($1)`, [ids])).rows;
+  else lbls = ids.map(id => db.prepare(`SELECT id, batch_number, label_number, pc_code FROM tracking_labels WHERE id=?`).get(id)).filter(Boolean);
+  const offenders = [];
+  for (const l of lbls) {
+    const pc = String(l.pc_code || '').trim();
+    if (pc && !pcs.has(pc)) offenders.push({ box: `${String(l.batch_number || '').trim()}/${l.label_number}`, batch: String(l.batch_number || '').trim(), pc });
+  }
+  return offenders.length ? { invoicePcs: [...pcs], offenders } : null;
+}
+
 // GET /api/tracking/box-packed/:labelId — v54S (DM, 17 Sep — 26U144/26T100 false rejections at the
 // truck): per-box authoritative Packing-IN check for the dispatch Scan Out screen, answering from
 // the DB via the SAME helper the dispatch gate uses (_v54kUnpackedBoxes: reversal-aware, blue/orange
@@ -10054,6 +10128,22 @@ app.post('/api/invoice/:id/dispatch-out', async (req, res) => {
         }
         _v54kOverrideNote = ` [unpacked-override by ${_by}: ${_unpacked.join(', ')}]`;
         console.warn(`[v54K unpacked-override] invoice ${invId}: ${_unpacked.join(', ')} dispatched without Packing IN by ${_by}`);
+      }
+    }
+    // v61E PC GATE: every scanned box's PC must be on this invoice's lines.
+    if (_v51vScanned.length) {
+      const _mm = await _v61ePcMismatch(inv, _v51vScanned);
+      if (_mm) {
+        const _byPc = _v61eAllowPcMismatch(req);
+        const _desc = _mm.offenders.slice(0, 8).map(o => `${o.box} is PC ${o.pc}`).join(', ') + (_mm.offenders.length > 8 ? ` … (+${_mm.offenders.length - 8})` : '');
+        if (!_byPc) {
+          console.warn(`[v61E pc-gate] invoice ${invId} (${inv.sap_doc_num}) lines [${_mm.invoicePcs.join(',')}] — BLOCKED: ${_desc}`);
+          return res.status(422).json({ ok: false, pc_mismatch: true, invoicePcs: _mm.invoicePcs, offenders: _mm.offenders,
+            error: `Dispatch blocked — invoice ${inv.sap_doc_num || ''} is for item ${_mm.invoicePcs.join(' / ')} but ${_mm.offenders.length} scanned box(es) are a different product: ${_desc}. The invoice does not match the goods — get SAP to raise the invoice on the correct SO line (admin can override).` });
+        }
+        _v54kOverrideNote += ` [pc-mismatch-override by ${_byPc}: invoice ${_mm.invoicePcs.join('/')} vs ${_desc}]`;
+        console.warn(`[v61E pc-gate] invoice ${invId}: PC mismatch overridden by ${_byPc} — ${_desc}`);
+        try { logAudit(_byPc, 'tracking', 'dispatch', 'DISPATCH_PC_MISMATCH_OVERRIDE', `invoice ${inv.sap_doc_num} lines ${_mm.invoicePcs.join('/')} vs ${_desc}`); } catch (_) {}
       }
     }
     // Build dispatch record
@@ -11841,6 +11931,23 @@ app.post('/api/invoice/dispatch-out-truck', async (req, res) => {
           }
           _v54kTruckNote = ` [unpacked-override by ${_by54k}: ${_unpacked54k.join(', ')}]`;
           console.warn(`[v54K unpacked-override] truck invoice ${invId}: ${_unpacked54k.join(', ')} dispatched without Packing IN by ${_by54k}`);
+        }
+      }
+      // v61E PC GATE (truck route): same rule as the single-invoice route; blocks only THIS invoice's entry.
+      if (_lbls51v.length) {
+        const _mm61e = await _v61ePcMismatch(inv, _lbls51v);
+        if (_mm61e) {
+          const _byPc61e = _v61eAllowPcMismatch(req);
+          const _desc61e = _mm61e.offenders.slice(0, 8).map(o => `${o.box} is PC ${o.pc}`).join(', ') + (_mm61e.offenders.length > 8 ? ` … (+${_mm61e.offenders.length - 8})` : '');
+          if (!_byPc61e) {
+            console.warn(`[v61E pc-gate] truck invoice ${invId} (${inv.sap_doc_num}) lines [${_mm61e.invoicePcs.join(',')}] — BLOCKED: ${_desc61e}`);
+            results.push({ invoiceId: invId, ok: false, pc_mismatch: true, invoicePcs: _mm61e.invoicePcs, offenders: _mm61e.offenders,
+              error: `Dispatch blocked — invoice ${inv.sap_doc_num || ''} is for item ${_mm61e.invoicePcs.join(' / ')} but ${_mm61e.offenders.length} scanned box(es) are a different product: ${_desc61e}. The invoice does not match the goods — get SAP to raise the invoice on the correct SO line (admin can override).` });
+            continue;
+          }
+          _v54kTruckNote += ` [pc-mismatch-override by ${_byPc61e}: invoice ${_mm61e.invoicePcs.join('/')} vs ${_desc61e}]`;
+          console.warn(`[v61E pc-gate] truck invoice ${invId}: PC mismatch overridden by ${_byPc61e} — ${_desc61e}`);
+          try { logAudit(_byPc61e, 'tracking', 'dispatch', 'DISPATCH_PC_MISMATCH_OVERRIDE', `invoice ${inv.sap_doc_num} lines ${_mm61e.invoicePcs.join('/')} vs ${_desc61e}`); } catch (_) {}
         }
       }
       const _sLabels = JSON.stringify(_lbls51v);
@@ -25220,8 +25327,22 @@ app.post('/api/tracking/recustomer', async (req, res) => {
     const _newSO = (newSapDocNum == null ? '' : String(newSapDocNum)).trim();
     if (!batchNumber || !newCustomer) return res.status(400).json({ ok:false, error:'batchNumber and newCustomer required' });
     const ts = new Date().toISOString();
-    const _PACK = {'0':1.5,'00':1.5,'000':1.5,'1':1.25,'2':1.0,'3':0.75,'4':0.5,'5':0.333};
+    // ═══ v61F (Vipin, 19 Dec — "Case of Aagya": 26ZA132A) ══════════════════════════════════════════════
+    // This route carried its OWN pack-size table — '2':1.0, '0':1.5, '3':0.75, '4':0.5 — which disagrees with
+    // the canonical _V44ZJ_PACK_SIZES ('2':1.75, '0':1.00, '3':2.25, '4':3.00) used by labels, scans and every
+    // report. A 14-box size-2 split therefore created a child planned at 14.00 L while its boxes hold 24.50 L:
+    // the child's Avail-to-Scan-In read 14.00 against 24.50 scanned in, its gross was derived from the wrong
+    // plan, and the parent kept the difference as phantom WIP. Only size 1 happened to agree. The child's
+    // quantity is now the SUM OF THE MOVED BOXES' OWN LABEL QTY (partial last box included); the canonical
+    // table is the fallback when a label carries no qty. The parent gives up exactly what the child takes.
+    const _PACK = _V44ZJ_PACK_SIZES;
     const boxesToLakhsServer = (boxes,size)=>{ const ps=_PACK[String(size)]||1; return (parseInt(boxes,10)||0)*ps; };
+    const _v61fLabelsLakhs = (lbls, size) => {
+      const arr = Array.isArray(lbls) ? lbls : [];
+      const withQty = arr.filter(l => parseFloat(l.qty) > 0);
+      if (withQty.length === arr.length && arr.length) return +arr.reduce((t, l) => t + parseFloat(l.qty), 0).toFixed(4);
+      return +boxesToLakhsServer(arr.length, size).toFixed(4);
+    };
 
     // ── v48W: SAP-FINALIZED GUARD, NOW MEASURED PER BOX (approved by Ishan) ──
     // The rule is unchanged in intent: a box SAP has already invoiced cannot be silently re-pointed.
@@ -25253,8 +25374,8 @@ app.post('/api/tracking/recustomer', async (req, res) => {
     // regex guard makes it bulletproof against any stray non-numeric). SQLite is dynamically typed — its
     // ABS() tolerates the text, so that path is unchanged.
     const labelSel = pgPool
-      ? (await pgPool.query(`SELECT id, label_number, customer, size, colour FROM tracking_labels WHERE batch_number=$1 AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 ORDER BY ABS(CASE WHEN label_number::text ~ '^-?[0-9]+$' THEN label_number::integer ELSE 0 END) ASC`,[batchNumber])).rows
-      : db.prepare(`SELECT id, label_number, customer, size, colour FROM tracking_labels WHERE batch_number=? AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 ORDER BY ABS(label_number) ASC`).all(batchNumber);
+      ? (await pgPool.query(`SELECT id, label_number, customer, size, colour, qty FROM tracking_labels WHERE batch_number=$1 AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 ORDER BY ABS(CASE WHEN label_number::text ~ '^-?[0-9]+$' THEN label_number::integer ELSE 0 END) ASC`,[batchNumber])).rows
+      : db.prepare(`SELECT id, label_number, customer, size, colour, qty FROM tracking_labels WHERE batch_number=? AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 ORDER BY ABS(label_number) ASC`).all(batchNumber);   // v61F: qty
     const totalBoxes = labelSel.length;
     let oldCustomer = labelSel.find(l=>l.customer)?.customer || ord?.customer || '';
     const size = ord?.size || labelSel[0]?.size || '2';
@@ -25359,7 +25480,7 @@ app.post('/api/tracking/recustomer', async (req, res) => {
         // correctly — and leaves the planner an obviously-empty field to complete. The PARENT is
         // untouched: it keeps customer A, so its own ship/bill remain valid.
         shipTo: shipTo||'', billTo: billTo||'', poNumber: newPoNumber||'',
-        qty: +boxesToLakhsServer(nSplit, size).toFixed(4), totalBoxes: nSplit,
+        qty: _v61fLabelsLakhs(_movingLabels, size), totalBoxes: nSplit,   // v61F: moved boxes' own litres (was a wrong per-route pack table)
         actualProd: +(totalBoxes>0 ? parentActual*nSplit/totalBoxes : 0).toFixed(3),
         actualQty:  +(totalBoxes>0 ? parentActual*nSplit/totalBoxes : 0).toFixed(3),
         isPrinted: doConvert ? true : !!(ord?.isPrinted),
@@ -25393,8 +25514,9 @@ app.post('/api/tracking/recustomer', async (req, res) => {
       // Reduce the parent proportionally (residual stays with customer A).
       if (ord) {
         const residual = totalBoxes - nSplit;
-        const cap = parseInt(ord.totalBoxes) || totalBoxes;
-        if (ord.qty != null) ord.qty = +(parseFloat(ord.qty) * (residual/ (cap||totalBoxes))).toFixed(4);
+        // v61F: the family's planned litres are invariant — the parent gives up exactly the litres the child took.
+        const _childL61f = _v61fLabelsLakhs(_movingLabels, size);
+        if (ord.qty != null) ord.qty = +Math.max(0, parseFloat(ord.qty) - _childL61f).toFixed(4);
         ord.totalBoxes = residual;
         ord._localEditedAt = Date.now();
       }
@@ -25468,7 +25590,7 @@ app.post('/api/tracking/recustomer', async (req, res) => {
       // print order (status pending, machine unassigned → surfaces in planning/printing for assignment)
       const poId = `${targetBatch}-PRINT`;
       const colour = ord?.colour || labelSel[0]?.colour || '';
-      const qtyLakhs = boxesToLakhsServer((doSplit?nSplit:totalBoxes), size);
+      const qtyLakhs = _v61fLabelsLakhs(doSplit ? _movingLabels : labelSel, size);   // v61F: real litres of the boxes converted
       // ═══ v51S PRINT-ORDER DATES = CONVERSION DATE, NOT THE PRODUCTION WINDOW (Ishan, 9 Aug) ════
       // v51R stamped the PRODUCTION window here and had it backwards. print_orders.start_date /
       // end_date are the print order's own SCHEDULING dates — they are what
@@ -25808,6 +25930,69 @@ app.get('/api/tracking/recustomer-candidates', async (req, res) => {
     const rows = pgPool ? (await pgPool.query(sql)).rows : db.prepare(sql).all();
     res.json({ ok:true, candidates: rows.map(r => ({ batchNumber: r.batch_number, customer: r.customer || '', boxes: Number(r.boxes)||0, labels: Number(r.labels)||0 })) });
   } catch(err) { res.status(500).json({ ok:false, error:err.message }); }
+});
+// v61F REPAIR — every split child created with the wrong pack table. GET previews, POST {apply:true} writes.
+// For each order with recustomerSplitFrom: child qty := Σ qty of its live non-orange labels; the parent
+// receives back the difference (family planned litres invariant). Admin only; audited per family.
+async function _v61fSplitQtyReport() {
+  const planState = await getPlanningStateAsync();
+  const orders = (planState.orders || []).filter(o => o && !o.deleted);
+  const kids = orders.filter(o => o.recustomerSplitFrom);
+  const out = [];
+  for (const k of kids) {
+    const bn = String(k.batchNumber || '').trim(); if (!bn) continue;
+    let rows;
+    if (pgPool) rows = (await pgPool.query(`SELECT qty FROM tracking_labels WHERE batch_number=$1 AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND COALESCE(label_number,0)<>0`, [bn])).rows;
+    else rows = db.prepare(`SELECT qty FROM tracking_labels WHERE batch_number=? AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND COALESCE(label_number,0)<>0`).all(bn);
+    if (!rows.length) continue;
+    const labelL = +rows.reduce((t, r) => t + (parseFloat(r.qty) || 0), 0).toFixed(4);
+    const curL = parseFloat(k.qty) || 0;
+    const parent = orders.find(o => String(o.batchNumber || '').trim() === String(k.recustomerSplitFrom).trim());
+    out.push({ child: bn, parent: parent ? parent.batchNumber : k.recustomerSplitFrom, boxes: rows.length, childQty: curL, childLabelQty: labelL,
+               delta: +(labelL - curL).toFixed(4), parentQty: parent ? (parseFloat(parent.qty) || 0) : null,
+               parentQtyAfter: parent ? +Math.max(0, (parseFloat(parent.qty) || 0) - (labelL - curL)).toFixed(4) : null,
+               needsFix: Math.abs(labelL - curL) > 0.01 });
+  }
+  return { planState, items: out };
+}
+app.get('/api/tracking/recustomer/split-qty-repair', async (req, res) => {
+  try {
+    const session = verifyToken(req.headers['x-session-token'] || req.query?.token);
+    if (!session || String(session.role||'').toLowerCase() !== 'admin') return res.status(403).json({ ok:false, error:'Admin required' });
+    const r = await _v61fSplitQtyReport();
+    res.json({ ok:true, build: APP_BUILD, total: r.items.length, needsFix: r.items.filter(i => i.needsFix).length, items: r.items });
+  } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
+});
+app.post('/api/tracking/recustomer/split-qty-repair', async (req, res) => {
+  try {
+    const session = verifyToken(req.headers['x-session-token'] || req.body?.token);
+    if (!session || String(session.role||'').toLowerCase() !== 'admin') return res.status(403).json({ ok:false, error:'Admin required' });
+    if (req.body?.apply !== true) return res.status(400).json({ ok:false, error:'Send {apply:true} to write; GET previews.' });
+    const only = req.body?.batch ? String(req.body.batch).trim().toUpperCase() : null;
+    const r = await _v61fSplitQtyReport();
+    const fixes = r.items.filter(i => i.needsFix && (!only || i.child.toUpperCase() === only));
+    const touched = [];
+    for (const f of fixes) {
+      const child = r.planState.orders.find(o => o && !o.deleted && String(o.batchNumber||'').trim() === f.child);
+      const parent = r.planState.orders.find(o => o && !o.deleted && String(o.batchNumber||'').trim() === String(f.parent||'').trim());
+      if (!child) continue;
+      child.qty = f.childLabelQty; child.totalBoxes = f.boxes; child.grossOverride = null; child.grossQty = null; child._localEditedAt = Date.now();
+      touched.push(child);
+      if (parent) { parent.qty = f.parentQtyAfter; parent._localEditedAt = Date.now(); touched.push(parent); }   // parent's own gross override left alone
+      try { logAudit(session.username, 'tracking', 'recustomer', 'SPLIT_QTY_REPAIRED', `${f.child}: ${f.childQty} → ${f.childLabelQty} L (${f.boxes} boxes); parent ${f.parent}: ${f.parentQty} → ${f.parentQtyAfter} L`); } catch (_) {}
+      console.log(`[v61F split-qty-repair] ${f.child}: ${f.childQty} → ${f.childLabelQty} L; parent ${f.parent}: ${f.parentQty} → ${f.parentQtyAfter} L`);
+    }
+    if (touched.length) {
+      await savePlanningState(r.planState);
+      _planningStateCache = r.planState; _planningStateCacheTime = Date.now();
+      for (const o of touched) {
+        const oj = JSON.stringify(o);
+        if (pgPool) await pgPool.query(`INSERT INTO production_orders (id,data_json,machine_id,batch_number,status,deleted,updated_at) VALUES ($1,$2,$3,$4,$5,false,NOW()::TEXT) ON CONFLICT(id) DO UPDATE SET data_json=$2, machine_id=$3, batch_number=$4, status=$5, deleted=false, updated_at=NOW()::TEXT`, [o.id, oj, o.machineId||null, o.batchNumber, o.status||'running']);
+        else db.prepare(`INSERT INTO production_orders (id,data_json,machine_id,batch_number,status,deleted,updated_at) VALUES (?,?,?,?,?,0,datetime('now')) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json, machine_id=excluded.machine_id, batch_number=excluded.batch_number, status=excluded.status, deleted=0, updated_at=datetime('now')`).run(o.id, oj, o.machineId||null, o.batchNumber, o.status||'running');
+      }
+    }
+    res.json({ ok:true, repaired: fixes.length, fixes });
+  } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
 });
 app.get('/api/tracking/recustomer-log', async (req, res) => {
   try {
