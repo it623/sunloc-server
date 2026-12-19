@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v61G';
+const APP_BUILD = 'v61H';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -11031,8 +11031,19 @@ async function _v46k_loadSplitFamilies() {
 // here). Guard: never assign more than the parent's gross — if the boxed sum exceeds it (gross
 // under-reported, or a cross-month slice smaller than the boxed total), scale the children down
 // proportionally so the map still conserves and the parent residual never goes negative.
+// ═══ v61H (Vipin, 19 Dec — 26Z140 / 26Z140A after the v61F repair) ═════════════════════════════════════════════
+// v59N grosses a child's share UP by the family A-grade (26Z140A: 35.00 packed ÷ 0.879 = 39.80 gross), i.e. it moves
+// the loss implied by that share INTO the child's gross — but the family's AIM waste stayed entirely on the parent.
+// Result: child avail-to-scan 39.80 against 35.00 scanned (a 4.80 phantom), parent avail 9.40 against 19.25 scanned
+// (clipped negative), family unscanned WIP 4.80 while family scan-in already exceeds family gross. Rule: the loss a
+// child carries in its gross is the child's waste. The applier records each child's embedded loss here (cumulative
+// map only); scan-summary then moves exactly that much AIM waste from the parent to the child. Family totals of
+// gross, waste and avail are unchanged — only the split between the rows is made consistent.
+let _v61hLossShare = {};   // childBatch -> { parent, loss }
 function _v46k_applyGrossApportionment(map, families) {
   if (!map || !families || !families.length) return;
+  const _isCumulative = (map === _grossByBatch);
+  if (_isCumulative) _v61hLossShare = {};
   for (const fam of families) {
     const parentGross = map[fam.parentBatch];
     if (!(parentGross > 0)) continue;                 // parent absent/zero in this map → nothing to split
@@ -11058,6 +11069,10 @@ function _v46k_applyGrossApportionment(map, families) {
       if (!(g > 0)) continue;
       map[c.batch] = (map[c.batch] || 0) + g;         // child has no own production_actuals → base 0
       assigned += g;
+      if (_isCumulative && c.packedShare > 0) {        // v61H: loss embedded by the v59N gross-up travels as waste
+        const loss = +(g - c.packedShare * scale).toFixed(3);
+        if (loss > 0.0005) _v61hLossShare[String(c.batch).trim()] = { parent: String(fam.parentBatch).trim(), loss };
+      }
     }
     map[fam.parentBatch] = Math.max(0, +(parentGross - ownTotal - assigned).toFixed(3));
   }
@@ -22943,6 +22958,21 @@ app.get('/api/tracking/scan-summary', async (req, res) => {
       if (r.type === 'salvage') wastage[bn][r.dept].salvage += parseFloat(r.total_qty||0);
       if (r.type === 'remelt')  wastage[bn][r.dept].remelt  += parseFloat(r.total_qty||0);
     });
+    // v61H: move each split child's embedded loss (see _v46k_applyGrossApportionment) from the parent's AIM waste to the
+    // child, salvage first then remelt, never more than the parent holds. Cumulative view only (as-of has no gross-up).
+    if (!asof) {
+      try {
+        const _keyOf = bn => Object.keys(wastage).find(k => String(k).trim().toUpperCase() === String(bn).trim().toUpperCase());
+        for (const [child, info] of Object.entries(_v61hLossShare || {})) {
+          const pk = _keyOf(info.parent); if (!pk || !wastage[pk] || !wastage[pk].aim) continue;
+          const pw = wastage[pk].aim; let left = info.loss;
+          const ck = _keyOf(child) || child;
+          if (!wastage[ck]) wastage[ck] = {}; if (!wastage[ck].aim) wastage[ck].aim = { salvage:0, remelt:0 };
+          const ts = Math.min(left, pw.salvage || 0); if (ts > 0) { pw.salvage = +(pw.salvage - ts).toFixed(4); wastage[ck].aim.salvage = +((wastage[ck].aim.salvage||0) + ts).toFixed(4); left -= ts; }
+          const tr = Math.min(left, pw.remelt || 0);  if (tr > 0) { pw.remelt  = +(pw.remelt  - tr).toFixed(4); wastage[ck].aim.remelt  = +((wastage[ck].aim.remelt||0)  + tr).toFixed(4); left -= tr; }
+        }
+      } catch (e) { console.warn('[v61H waste-share]', e.message); }
+    }
     const dispatched = {};
     dispatchRows.forEach(r => { if (r.batch_number) dispatched[r.batch_number] = parseFloat(r.total_qty||0); });
     // ═══ v61A (Vipin, 4 Dec): a dispatched invoice's batch allocation is authoritative. Where the dispatch records
