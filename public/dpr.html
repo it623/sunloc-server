@@ -499,7 +499,7 @@ input[type=number] { -moz-appearance:textfield; appearance:textfield; }
   </div>
 </div>
 <div id="nav">
-  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v61H</small></div>
+  <div class="nbrand"><b>DPR</b>.tracker <small>v7 · build v61J</small></div>
   <div class="ntabs">
     <div class="ntab on" onclick="go('entry')">✏ Data Entry</div>
     <div class="ntab" onclick="go('analytics')">📊 Analytics</div>
@@ -1211,12 +1211,24 @@ function _dprMergeOnto(serverData, localData, dirty){
 function _dprAcceptServer(fl,d,serverData,rev,savedAt,opts){
   opts=opts||{};
   const onScreen = (fl===curFloor && d===getDate() && document.getElementById('page-entry')?.classList.contains('on'));
-  let local=null; try{ local = (onScreen && !opts.noDom && typeof collectForm==='function') ? collectForm() : JSON.parse(_dprLsGet(skey(fl,d))||'null'); }catch(_){ local=null; }
-  const dirty = (local && !opts.force) ? (_dprDirtySlots(fl,d,local)||[]) : [];
+  // v61J: the form is only "this device's copy" when it was rendered from the current base (or the user is typing on it).
+  const domFresh = onScreen && _v61jDomFresh(fl,d);
+  const useDom = onScreen && !opts.noDom && typeof collectForm==='function' && (domFresh || unsaved);
+  let local=null; try{ local = useDom ? collectForm() : JSON.parse(_dprLsGet(skey(fl,d))||'null'); }catch(_){ local=null; }
+  let dirty = (local && !opts.force) ? (_dprDirtySlots(fl,d,local)||[]) : [];
+  if(useDom && !domFresh && dirty.length){
+    // typing on a form that is behind the base: only cells the user has FILLED are edits; blanks are the old render
+    const _ls=(local&&local.shifts)||{};
+    const before=dirty.length;
+    dirty = dirty.filter(k=>{ const i=k.indexOf('|'); if(i<0||k==='_day') return true; const sh=k.slice(0,i), mc=k.slice(i+1); if(mc==='_staff') return true; return _dprSlotSig(((_ls[sh]||{}).machines||{})[mc])!==''; });
+    if(before!==dirty.length) console.warn('[DPR v61J] stale form —', before-dirty.length, 'blank cell(s) not treated as edits for', fl, d);
+  }
+  if(onScreen && !useDom) console.log('[DPR v61J] form behind base for', fl, d, '— server copy taken, form re-rendered');
   const held = (dirty.length && local) ? _dprMergeOnto(serverData, local, dirty) : JSON.parse(JSON.stringify(serverData||{}));
   held._rev = Number(rev)||0; held._savedAt = savedAt ? new Date(savedAt).getTime() : Date.now();
   try{ _dprLsSet(skey(fl,d), JSON.stringify(held)); }catch(_){}
   _dprSetBase(fl,d,rev,serverData);
+  if(onScreen && !unsaved && !opts.noRender){ try{ setTimeout(()=>{ if(!unsaved && fl===curFloor && d===getDate()) renderEntry(); },0); }catch(_){} }   // v61J: form catches up
   return { data: held, kept: dirty };
 }
 
@@ -1983,7 +1995,7 @@ async function _dprPushRawInner(fl,d,data){
         // applies only those slots when it has moved on; with none, it writes nothing and sends the day back.
         baseRev: (()=>{ const b=_dprLoadBase(fl,d); return (b && data && data._rev!==undefined) ? Number(data._rev) : (b ? Number(b.rev) : null); })(),
         dirtySlots: _dprDirtySlots(fl,d,data) || undefined,
-        clearedSlots: _v61aClearedSlots(fl,d,data),   // v61A: the only empty slots allowed to overwrite server data
+        clearedSlots: _v61jDomFresh(fl,d) ? _v61aClearedSlots(fl,d,data) : [],   // v61A: the only empty slots allowed to overwrite server data · v61J: never from a form that is behind the base
         deviceId: _dprDeviceId(),
         // v50K: declare the machines THIS floor view is authoritative for. The server replaces only
         // these, so a machine this client never loaded keeps its rows — and a machine that IS on
@@ -3107,7 +3119,39 @@ function updateCutTotals(sh){
   if(be) be.textContent = b>0 ? b.toFixed(2) : '—';
   _renderCutKpi();
 }
+// ═══ v61J (Ishan, 20 Dec — SF 19 Dec: B/C shifts blank in Data Entry except MC25, full on Plant Report) ═══════
+// The Data Entry form is rendered from the local copy, but a report visit refreshes that copy AND its base in the
+// background without re-rendering the form. When the server then advanced again, the merge took the STALE FORM as
+// "this device's edits": every B/C cell blank on the old form but filled on the server was counted as a change and
+// laid over the fresh server copy, which was then stored under the new revision — stale for good, and the same
+// mechanism as Rahul's missing C shift. The form now records the revision it was rendered from; a form that is
+// behind the base is never read as edits (unless the user is actually typing, and then only its filled cells
+// count), the cleared-slot list is not sent from a stale form, and returning to Data Entry re-renders.
+window._dprDomRev = window._dprDomRev || null;   // {k:'fl|d', rev}
+// One-time per device: copies poisoned by the old merge carry the server's revision, so they would never re-pull.
+// Drop the revision and base of every cached day in the current and previous production month; the next sync
+// re-pulls each (no base → the server copy is taken whole). Nothing unsaved is touched (runs before any typing).
+(function _v61jResyncOnce(){
+  try{
+    if(localStorage.getItem('dpr_v61j_resync')) return;
+    const ym = dprCurrentYM(); const [y,m] = ym.split('-').map(Number); const prev = new Date(y, m-2, 1); const pym = prev.getFullYear()+'-'+String(prev.getMonth()+1).padStart(2,'0');
+    let n=0;
+    for(const k of _dprLsKeys()){
+      const d=_dprDayOfKey(k); if(!d) continue; const km=d.slice(0,7); if(km!==ym && km!==pym) continue;
+      if(k.startsWith('dpr3b_')){ _dprLsRemove(k); n++; continue; }
+      if(k.startsWith('dpr3_')){ try{ const o=JSON.parse(_dprLsGet(k)||'null'); if(o && o._rev!=null){ delete o._rev; _dprLsSet(k, JSON.stringify(o)); n++; } }catch(_){} }
+    }
+    localStorage.setItem('dpr_v61j_resync', new Date().toISOString());
+    if(n) console.log('[DPR v61J] one-time resync armed for', n, 'cached day/base record(s) —', ym, '&', pym);
+  }catch(e){ console.warn('[DPR v61J] resync-once skipped:', e?.message); }
+})();
+function _v61jDomFresh(fl,d){
+  const r = window._dprDomRev; if(!r || r.k!==fl+'|'+d) return false;
+  const base = _dprLoadBase(fl,d); if(!base) return true;
+  return Number(r.rev||0) === Number(base.rev||0);
+}
 function renderShifts(){
+  try{ const _dd=loadDay(curFloor,getDate()); window._dprDomRev={k:curFloor+'|'+getDate(), rev:(_dd&&_dd._rev)!=null?Number(_dd._rev):0}; }catch(_){}   // v61J
   const fl=curFloor, d=getDate();
   const day=loadDay(fl,d);
   const mcs=getActiveMachines(fl);
@@ -5700,7 +5744,8 @@ function go(page){
   document.getElementById('page-'+page)?.classList.add('on');
   const idx={entry:0,analytics:1,trends:2,aim:3,perf:4,history:5,plant:6,search:7,closed:8,settings:9};
   document.querySelectorAll('.ntab')[idx[page]]?.classList.add('on');
-  if(page==='analytics') renderAnalytics();
+  if(page==='entry'){ if(!unsaved){ try{ renderEntry(); }catch(_){} } }   // v61J: show the copy the reports just refreshed
+  else if(page==='analytics') renderAnalytics();
   else if(page==='trends') renderTrends();
   else if(page==='aim'){
     renderAIM(); // render immediately from localStorage (fast)
