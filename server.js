@@ -16,7 +16,7 @@ const fs      = require('fs');
 // all read this — so the reported version can never again drift from the deployed code (the v46B
 // deploy confusion was a stale hardcoded 'v45ZV' health stamp masquerading as a failed deploy). A
 // validator check (sunloc_validate.py) fails the build if this does not match the HTML build markers.
-const APP_BUILD = 'v61J';
+const APP_BUILD = 'v61K';
 // ═══ v53K item 1 — FUTURE-TS CLAMP (re-applied; first shipped in v53I, dropped when v53J was forked ═
 // from v53H in a parallel chat and deployed over it) ══════════════════════════════════════════════
 // 68 real AIM scans arrived stamped 2036 because the scan routes store the CLIENT's ts verbatim and
@@ -25411,7 +25411,14 @@ app.post('/api/tracking/recustomer', async (req, res) => {
     const size = ord?.size || labelSel[0]?.size || '2';
     const wasPrinted = !!(ord?.isPrinted);
 
-    const nSplit = Math.max(0, parseInt(splitBoxes,10)||0);
+    // ═══ v61K (Shrikant, 21 Dec — 26ZG268: "4 boxes (5 lakh)" split gave the child 4.30 L) ════════════════════════
+    // The split always took the LAST N boxes by label number, and the last box of a batch is usually a PARTIAL
+    // (26ZG268 box 8 held 0.55 L, not 1.25). So "4 boxes" moved 3 full + 1 partial = 4.30 L, not the 5.00 L the
+    // PM had sold. From here: (1) the PM can pick the exact boxes (body.labelIds); (2) without a pick, the split
+    // prefers FULL boxes and takes a partial only when there are not enough full ones; (3) body.preview:true
+    // returns the box list with each box's litres so the modal shows what will move before anything is written.
+    const _v61kPick = Array.isArray(req.body?.labelIds) ? req.body.labelIds.map(String) : null;
+    const nSplit = _v61kPick ? _v61kPick.length : Math.max(0, parseInt(splitBoxes,10)||0);
     const doSplit = nSplit > 0 && nSplit < totalBoxes;     // full switch if 0 or ≥ total
     const doConvert = !!convertToPrinted && !wasPrinted;
 
@@ -25440,9 +25447,34 @@ app.post('/api/tracking/recustomer', async (req, res) => {
     // invoiced ones and it still blocks outright.
     const _freePool  = labelSel.filter(l => !_invoicedLabelIds.has(String(l.id)));
     const _freeBoxes = Math.max(0, _freePool.length - _sapC.unidentified);
-    let _movingLabels = doSplit ? labelSel.slice(totalBoxes - nSplit) : labelSel;
+    // v61K: a box is "full" when it holds the batch's standard box litres (the largest qty seen on the batch, which
+    // is the pack size); anything smaller is a partial. Tail-first over FULL boxes, partials only as a last resort.
+    const _v61kStd = Math.max(0, ...labelSel.map(l => parseFloat(l.qty) || 0));
+    const _v61kIsFull = l => _v61kStd > 0 && (parseFloat(l.qty) || 0) >= _v61kStd - 0.001;
+    const _v61kChoose = (pool, n) => {
+      const full = pool.filter(_v61kIsFull), part = pool.filter(l => !_v61kIsFull(l));
+      const take = full.slice(Math.max(0, full.length - n));
+      return take.length >= n ? take : part.slice(Math.max(0, part.length - (n - take.length))).concat(take);
+    };
+    let _movingLabels;
+    if (_v61kPick) {
+      const _byId = new Map(labelSel.map(l => [String(l.id), l]));
+      const _bad = _v61kPick.filter(id => !_byId.has(id));
+      if (_bad.length) return res.json({ ok:false, error:`${_bad.length} selected box(es) are not live boxes of ${batchNumber} — reopen Re-Customer and pick again.` });
+      _movingLabels = labelSel.filter(l => _v61kPick.includes(String(l.id)));
+    } else {
+      _movingLabels = doSplit ? _v61kChoose(labelSel, nSplit) : labelSel;
+    }
+    // v61K PREVIEW: the box list with litres, which are free, which would move — nothing written.
+    if (req.body?.preview === true) {
+      const _mv = new Set(_movingLabels.map(l => String(l.id)));
+      return res.json({ ok:true, preview:true, batchNumber, totalBoxes, freeBoxes: _freeBoxes, stdBoxLakhs: _v61kStd,
+        boxes: labelSel.map(l => ({ id: String(l.id), box: l.label_number, qty: +(parseFloat(l.qty)||0).toFixed(4), full: _v61kIsFull(l),
+                                    free: !_invoicedLabelIds.has(String(l.id)), moving: _mv.has(String(l.id)) })),
+        movingLakhs: _v61fLabelsLakhs(_movingLabels, size), sapDocs: _sapDocs || [], movingDefault: !doSplit ? [] : _v61kChoose(_freePool, nSplit).map(l => String(l.id)) });
+    }
     if (_sapAny) {
-      if (doSplit) _movingLabels = _freePool.slice(Math.max(0, _freePool.length - nSplit));
+      if (doSplit && !_v61kPick) _movingLabels = _v61kChoose(_freePool, nSplit);
       const _clash = _movingLabels.filter(l => _invoicedLabelIds.has(String(l.id)));
       if (!doSplit || nSplit > _freeBoxes || _clash.length) {
         const detail = !doSplit
@@ -26026,6 +26058,73 @@ app.post('/api/tracking/recustomer/split-qty-repair', async (req, res) => {
     }
     res.json({ ok:true, repaired: fixes.length, fixes });
   } catch (e) { res.status(500).json({ ok:false, error:e.message }); }
+});
+// ═══ v61K REPAIR — move specific boxes between a split parent and its child (admin). Used to put 26ZG268 right:
+// box 8 (partial, 0.55 L) back to the parent and box 4 (full) to 26ZG268A. Labels + all their scans (and orange
+// children) re-batch in place, the target's customer/PO/ship/bill are stamped on them, planned litres move with
+// the boxes, recustomer_log + audit record it. Refused for a box that has been dispatched.
+app.post('/api/tracking/recustomer/move-boxes', async (req, res) => {
+  try {
+    const session = verifyToken(req.headers['x-session-token'] || req.body?.token);
+    if (!session || String(session.role||'').toLowerCase() !== 'admin') return res.status(403).json({ ok:false, error:'Admin required' });
+    const from = String(req.body?.from||'').trim().toUpperCase(), to = String(req.body?.to||'').trim().toUpperCase();
+    const nums = (Array.isArray(req.body?.labelNumbers) ? req.body.labelNumbers : []).map(x => String(x).trim()).filter(Boolean);
+    const reason = String(req.body?.reason||'').trim();
+    if (!from || !to || from === to || !nums.length) return res.status(400).json({ ok:false, error:'from, to and labelNumbers[] required' });
+    const planState = await getPlanningStateAsync();
+    const orders = (planState.orders||[]).filter(o => o && !o.deleted);
+    const oF = orders.find(o => String(o.batchNumber||'').trim().toUpperCase() === from);
+    const oT = orders.find(o => String(o.batchNumber||'').trim().toUpperCase() === to);
+    if (!oF || !oT) return res.status(404).json({ ok:false, error:`order not found for ${!oF ? from : to}` });
+    const root = b => String(b.recustomerSplitFrom || b.batchNumber || '').trim().toUpperCase();
+    if (!(root(oF) === root(oT) || root(oF) === to || root(oT) === from)) return res.status(400).json({ ok:false, error:`${from} and ${to} are not members of the same split family` });
+    const q = pgPool
+      ? (await pgPool.query(`SELECT id, label_number, qty FROM tracking_labels WHERE batch_number=$1 AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND TRIM(CAST(label_number AS TEXT)) = ANY($2)`, [from, nums])).rows
+      : nums.map(n => db.prepare(`SELECT id, label_number, qty FROM tracking_labels WHERE batch_number=? AND COALESCE(voided,0)=0 AND COALESCE(is_orange,0)=0 AND TRIM(CAST(label_number AS TEXT))=?`).get(from, n)).filter(Boolean);
+    const missing = nums.filter(n => !q.some(l => String(l.label_number).trim() === n));
+    if (missing.length) return res.status(404).json({ ok:false, error:`box(es) ${missing.join(', ')} not found live on ${from}` });
+    for (const l of q) {
+      const d = pgPool ? (await pgPool.query(`SELECT 1 FROM tracking_scans WHERE label_id=$1 AND dept='dispatch' LIMIT 1`, [l.id])).rows[0]
+                       : db.prepare(`SELECT 1 FROM tracking_scans WHERE label_id=? AND dept='dispatch' LIMIT 1`).get(l.id);
+      if (d) return res.status(409).json({ ok:false, error:`box ${l.label_number} of ${from} has a dispatch scan — cannot move` });
+    }
+    const tl = pgPool ? (await pgPool.query(`SELECT customer, po_number, ship_to, bill_to FROM tracking_labels WHERE batch_number=$1 AND COALESCE(voided,0)=0 LIMIT 1`, [to])).rows[0]
+                      : db.prepare(`SELECT customer, po_number, ship_to, bill_to FROM tracking_labels WHERE batch_number=? AND COALESCE(voided,0)=0 LIMIT 1`).get(to);
+    const cust = (tl && tl.customer) || oT.customer || '', po = (tl && tl.po_number) || oT.poNumber || null, sh = (tl && tl.ship_to) || oT.shipTo || null, bl = (tl && tl.bill_to) || oT.billTo || null;
+    for (const l of q) {
+      if (pgPool) {
+        await pgPool.query(`UPDATE tracking_labels SET batch_number=$1, customer=$2, po_number=COALESCE($3,po_number), ship_to=$4, bill_to=$5, printed=0, printed_at=NULL, qr_data=NULL WHERE id=$6`, [to, cust, po, sh, bl, l.id]);
+        await pgPool.query(`UPDATE tracking_scans SET batch_number=$1 WHERE label_id=$2`, [to, l.id]);
+        await pgPool.query(`UPDATE tracking_labels SET batch_number=$1, customer=$2, po_number=COALESCE($3,po_number), ship_to=$4, bill_to=$5, printed=0, printed_at=NULL, qr_data=NULL WHERE parent_label_id=$6 AND COALESCE(is_orange,0)=1 AND COALESCE(voided,0)=0`, [to, cust, po, sh, bl, l.id]);
+        await pgPool.query(`UPDATE tracking_scans SET batch_number=$1 WHERE label_id IN (SELECT id FROM tracking_labels WHERE parent_label_id=$2 AND COALESCE(is_orange,0)=1)`, [to, l.id]);
+      } else {
+        db.prepare(`UPDATE tracking_labels SET batch_number=?, customer=?, po_number=COALESCE(?,po_number), ship_to=?, bill_to=?, printed=0, printed_at=NULL, qr_data=NULL WHERE id=?`).run(to, cust, po, sh, bl, l.id);
+        db.prepare(`UPDATE tracking_scans SET batch_number=? WHERE label_id=?`).run(to, l.id);
+        db.prepare(`UPDATE tracking_labels SET batch_number=?, customer=?, po_number=COALESCE(?,po_number), ship_to=?, bill_to=?, printed=0, printed_at=NULL, qr_data=NULL WHERE parent_label_id=? AND COALESCE(is_orange,0)=1 AND COALESCE(voided,0)=0`).run(to, cust, po, sh, bl, l.id);
+        db.prepare(`UPDATE tracking_scans SET batch_number=? WHERE label_id IN (SELECT id FROM tracking_labels WHERE parent_label_id=? AND COALESCE(is_orange,0)=1)`).run(to, l.id);
+      }
+    }
+    const L = +q.reduce((t, l) => t + (parseFloat(l.qty)||0), 0).toFixed(4);
+    oF.qty = +Math.max(0, (parseFloat(oF.qty)||0) - L).toFixed(4); oF.totalBoxes = Math.max(0, (parseInt(oF.totalBoxes)||0) - q.length); oF._localEditedAt = Date.now();
+    oT.qty = +((parseFloat(oT.qty)||0) + L).toFixed(4); oT.totalBoxes = (parseInt(oT.totalBoxes)||0) + q.length; oT.grossOverride = null; oT.grossQty = null; oT._localEditedAt = Date.now();
+    await savePlanningState(planState); _planningStateCache = planState; _planningStateCacheTime = Date.now();
+    for (const o of [oF, oT]) {
+      const oj = JSON.stringify(o);
+      if (pgPool) await pgPool.query(`INSERT INTO production_orders (id,data_json,machine_id,batch_number,status,deleted,updated_at) VALUES ($1,$2,$3,$4,$5,false,NOW()::TEXT) ON CONFLICT(id) DO UPDATE SET data_json=$2, machine_id=$3, batch_number=$4, status=$5, deleted=false, updated_at=NOW()::TEXT`, [o.id, oj, o.machineId||null, o.batchNumber, o.status||'running']);
+      else db.prepare(`INSERT INTO production_orders (id,data_json,machine_id,batch_number,status,deleted,updated_at) VALUES (?,?,?,?,?,0,datetime('now')) ON CONFLICT(id) DO UPDATE SET data_json=excluded.data_json, machine_id=excluded.machine_id, batch_number=excluded.batch_number, status=excluded.status, deleted=0, updated_at=datetime('now')`).run(o.id, oj, o.machineId||null, o.batchNumber, o.status||'running');
+    }
+    try { _grossByBatch = null; } catch (_) {}
+    const ts = new Date().toISOString();
+    try {
+      const row = [ 'rc-mv-' + Date.now().toString(36), from, to, 'move_boxes', oF.customer||'', cust, oF.poNumber||'', po||'', '', sh||'', bl||'', q.length, q.length, 0,
+                    JSON.stringify(q.map(l => l.id)), JSON.stringify({ from, boxes: nums, lakhs: L }), JSON.stringify({ to, fromQty: oF.qty, toQty: oT.qty }), reason || 'admin box move', session.username, ts ];
+      if (pgPool) await pgPool.query(`INSERT INTO recustomer_log (id,batch_number,child_batch_number,action_type,from_customer,to_customer,from_po,to_po,card_code,ship_to,bill_to,split_boxes,total_boxes,converted_to_printed,labels_affected,before_json,after_json,reason,by_user,ts) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`, row);
+      else db.prepare(`INSERT INTO recustomer_log (id,batch_number,child_batch_number,action_type,from_customer,to_customer,from_po,to_po,card_code,ship_to,bill_to,split_boxes,total_boxes,converted_to_printed,labels_affected,before_json,after_json,reason,by_user,ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...row);
+    } catch (e) { console.warn('[v61K move-boxes] recustomer_log:', e.message); }
+    try { logAudit(session.username, 'tracking', 'recustomer', 'SPLIT_BOXES_MOVED', `${from} → ${to}: box(es) ${nums.join(', ')} (${L} L); ${from} now ${oF.qty} L, ${to} now ${oT.qty} L`); } catch (_) {}
+    console.log(`[v61K move-boxes] ${from} → ${to}: ${nums.join(', ')} (${L} L) by ${session.username}`);
+    res.json({ ok:true, moved: q.length, lakhs: L, from: { batch: from, qty: oF.qty }, to: { batch: to, qty: oT.qty } });
+  } catch (e) { console.error('[v61K move-boxes]', e.message); res.status(500).json({ ok:false, error:e.message }); }
 });
 app.get('/api/tracking/recustomer-log', async (req, res) => {
   try {

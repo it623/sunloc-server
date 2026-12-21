@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sunloc Tracking Suite v1.0 · build v61J</title>
+<title>Sunloc Tracking Suite v1.0 · build v61K</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <!-- v50W: xlsx-js-style is a drop-in superset of SheetJS 0.18 (identical API + cell .s styling).
      Loaded AFTER the cdnjs build so it takes over window.XLSX; if this CDN is unreachable the
@@ -604,7 +604,7 @@ input[type=number]{font-family:var(--mono)}
   <div class="login-card">
     <div class="login-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v61J</p>
+      <p>Tracking Suite v1.0 · build v61K</p>
     </div>
     <div class="form-group">
       <label>Select Department / Role</label>
@@ -641,7 +641,7 @@ input[type=number]{font-family:var(--mono)}
 <div id="sidebar">
     <div class="sb-logo">
       <h1>SUNLOC</h1>
-      <p>Tracking Suite v1.0 · build v61J</p>
+      <p>Tracking Suite v1.0 · build v61K</p>
     </div>
     <div class="sb-user">
       <div class="sb-avatar" id="sb-avatar">A</div>
@@ -7228,8 +7228,11 @@ async function openRecustomer(preBatch){
     </div>
     <div class="form-group" style="border-top:1px dashed var(--border);padding-top:8px">
       <label>Split — boxes to switch <span style="color:var(--text3);font-weight:400">(0 / blank = full switch)</span></label>
-      <input type="number" id="rc-split" class="form-control" value="0" min="0" placeholder="0">
+      <input type="number" id="rc-split" class="form-control" value="0" min="0" placeholder="0" oninput="_rcAutoPick()">
       <div style="font-size:11px;color:var(--text3);margin-top:3px">If less than total, a new batch <b><span id="rc-childhint">…A</span></b> is created for the switched boxes; the rest stay with the current customer.</div>
+      <!-- v61K: the exact boxes that will move, with each box's litres — partial boxes are marked and left out of the auto-pick -->
+      <div id="rc-boxes" style="margin-top:8px;font-size:12px;color:var(--text3)">Loading boxes…</div>
+      <div id="rc-boxes-sum" style="margin-top:6px;font-size:12px;font-weight:700"></div>
     </div>
     <div class="form-group" style="border-top:1px dashed var(--border);padding-top:8px">
       <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="rc-convert" style="width:auto" onchange="_rcConvertToggle()"> Convert to printed <span style="color:var(--text3);font-weight:400">(only if batch is currently unprinted)</span></label>
@@ -7254,8 +7257,51 @@ function _rcInfo(){
   const info=document.getElementById('rc-info'); if(info) info.innerHTML=`${n} box(es) · ${b?.isPrinted?'PRINTED':'UNPRINTED'}${b?.customer?' · current: '+b.customer:''}`;
   const sp=document.getElementById('rc-split'); if(sp) sp.max=n;
   const ch=document.getElementById('rc-childhint'); if(ch) ch.textContent=bn+'A';
+  _rcLoadBoxes();   // v61K
 }
 function _rcConvertToggle(){ const f=document.getElementById('rc-print-fields'); const c=document.getElementById('rc-convert'); if(f&&c) f.style.display=c.checked?'block':'none'; }
+// ═══ v61K (Shrikant, 21 Dec — 26ZG268 "4 boxes (5 lakh)" split moved 4.30 L because the last box was a partial) ═══
+// The modal now lists the batch's boxes with their litres; the number typed auto-picks the last N FULL boxes
+// (partials marked and skipped unless ticked by hand); the PM can tick/untick any box; the litres that will move
+// are shown live and in the confirm; the server moves exactly the ticked boxes.
+let _rcBoxList = [];   // [{id, box, qty, full, free}]
+async function _rcLoadBoxes(){
+  const bn=document.getElementById('rc-batch')?.value; const host=document.getElementById('rc-boxes'); if(!bn||!host) return;
+  _rcBoxList=[]; host.textContent='Loading boxes…';
+  try{
+    const r=await fetch(serverUrl+'/api/tracking/recustomer',{method:'POST',headers:{'Content-Type':'application/json','x-session-token':currentUser?.token||''},body:JSON.stringify({batchNumber:bn,newCustomer:'(preview)',reason:'(preview)',splitBoxes:0,preview:true})});
+    const j=await r.json();
+    if(!(j&&j.ok&&j.preview&&Array.isArray(j.boxes))){ host.textContent=(j&&j.error)||'Box list unavailable — the split will take the last N full boxes.'; return; }
+    _rcBoxList=j.boxes;
+    const n=_rcBoxList.length, nFull=_rcBoxList.filter(b=>b.full).length, nPart=n-nFull;
+    host.innerHTML=`<div style="margin-bottom:4px">${n} box(es) · standard box ${(j.stdBoxLakhs||0).toFixed(2)} L${nPart?` · <span style="color:#C55A11">${nPart} partial</span>`:''}${j.freeBoxes<n?` · <span style="color:#b91c1c">${n-j.freeBoxes} committed to SAP (locked)</span>`:''}</div>`+
+      `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:4px">`+
+      _rcBoxList.map(b=>`<label style="display:flex;align-items:center;gap:5px;padding:3px 6px;border:1px solid var(--border);border-radius:6px;${!b.free?'opacity:.45':''}${!b.full?';background:#fff7ed':''}"><input type="checkbox" class="rc-box" data-id="${b.id}" ${!b.free?'disabled':''} onchange="_rcSum()" style="width:auto"> <span>Box ${b.box}</span> <span style="margin-left:auto;font-family:var(--mono);font-size:11px;${!b.full?'color:#C55A11;font-weight:700':''}">${b.qty.toFixed(2)}</span></label>`).join('')+`</div>`;
+    _rcAutoPick();
+  }catch(e){ host.textContent='Box list unavailable ('+(e?.message||e)+') — the split will take the last N full boxes.'; }
+}
+function _rcAutoPick(){
+  const n=parseInt(document.getElementById('rc-split')?.value)||0;
+  const cbs=[...document.querySelectorAll('.rc-box')]; if(!cbs.length) return;
+  cbs.forEach(c=>{ c.checked=false; });
+  if(n>0){
+    const by=id=>_rcBoxList.find(b=>b.id===id);
+    const avail=cbs.filter(c=>!c.disabled);
+    const full=avail.filter(c=>by(c.dataset.id)?.full), part=avail.filter(c=>!by(c.dataset.id)?.full);
+    let pick=full.slice(Math.max(0,full.length-n));
+    if(pick.length<n) pick=part.slice(Math.max(0,part.length-(n-pick.length))).concat(pick);
+    pick.forEach(c=>{ c.checked=true; });
+  }
+  _rcSum();
+}
+function _rcPicked(){ return [...document.querySelectorAll('.rc-box:checked')].map(c=>c.dataset.id); }
+function _rcSum(){
+  const el=document.getElementById('rc-boxes-sum'); if(!el) return;
+  const ids=_rcPicked(); const L=ids.reduce((t,id)=>t+((_rcBoxList.find(b=>b.id===id)||{}).qty||0),0);
+  const sp=document.getElementById('rc-split'); if(sp && _rcBoxList.length && parseInt(sp.value||0)!==ids.length && document.activeElement!==sp) sp.value=ids.length;
+  const partial=ids.filter(id=>!(_rcBoxList.find(b=>b.id===id)||{}).full).length;
+  el.innerHTML = ids.length ? `Moving <b>${ids.length}</b> box(es) · <b>${L.toFixed(2)} L</b>${partial?` <span style="color:#C55A11">(incl. ${partial} partial box)</span>`:''}` : (_rcBoxList.length ? 'No boxes ticked — full switch of every box.' : '');
+}
 async function confirmRecustomer(){
   const batchNumber=document.getElementById('rc-batch')?.value;
   const newCustomer=(document.getElementById('rc-customer')?.value||'').trim();
@@ -7272,14 +7318,18 @@ async function confirmRecustomer(){
   if(!batchNumber||!newCustomer){ alert('Batch and new customer are required.'); return; }
   if(!reason){ alert('Please enter a reason (audited).'); return; }
   const total=_rcBoxCount(batchNumber);
-  if(splitBoxes>0 && splitBoxes>=total){ alert(`Split (${splitBoxes}) must be less than total boxes (${total}). Leave 0 for a full switch.`); return; }
-  const splitMsg = splitBoxes>0 ? `${splitBoxes} of ${total} box(es) → new batch ${batchNumber}A` : `all ${total} box(es)`;
+  const labelIds=_rcPicked();   // v61K: exact boxes
+  if(labelIds.length && labelIds.length>=total){ alert(`You have ticked every box (${labelIds.length}) — untick some for a split, or set 0 and untick all for a full switch.`); return; }
+  if(!labelIds.length && splitBoxes>0 && splitBoxes>=total){ alert(`Split (${splitBoxes}) must be less than total boxes (${total}). Leave 0 for a full switch.`); return; }
+  const _L=labelIds.reduce((t,id)=>t+((_rcBoxList.find(b=>b.id===id)||{}).qty||0),0);
+  const _boxNos=labelIds.map(id=>(_rcBoxList.find(b=>b.id===id)||{}).box).filter(x=>x!=null).join(', ');
+  const splitMsg = labelIds.length ? `${labelIds.length} of ${total} box(es) [${_boxNos}] = ${_L.toFixed(2)} L → new batch ${batchNumber}A` : (splitBoxes>0 ? `${splitBoxes} of ${total} box(es) → new batch ${batchNumber}A` : `all ${total} box(es)`);
   if(!confirm(`Re-customer ${batchNumber} → "${newCustomer}" (${splitMsg})${convertToPrinted?' + convert to printed':''}?`)) return;
   try{
     const r=await fetch(serverUrl+'/api/tracking/recustomer',{
       method:'POST',
       headers:{'Content-Type':'application/json','x-session-token':currentUser?.token||''},
-      body:JSON.stringify({batchNumber,newCustomer,newCardCode,newPoNumber,shipTo,billTo,reason,splitBoxes,convertToPrinted,printMatter,printType,newSapDocNum})
+      body:JSON.stringify({batchNumber,newCustomer,newCardCode,newPoNumber,shipTo,billTo,reason,splitBoxes:(labelIds.length||splitBoxes),labelIds:(labelIds.length?labelIds:undefined),convertToPrinted,printMatter,printType,newSapDocNum})   // v61K
     });
     const j=await r.json();
     if(j&&j.ok){
